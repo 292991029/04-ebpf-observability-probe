@@ -140,4 +140,25 @@ func TestReassembler_RedisMySQLAndTLS(t *testing.T) {
 	if len(tTxns) != 1 || tTxns[0].Protocol != protocol.ProtoHTTP1 || !tTxns[0].IsTLS || tTxns[0].Endpoint != "/fast" {
 		t.Fatalf("unexpected tls http txns: %+v", tTxns)
 	}
+
+	// Truncated MySQL ResultSet completes via OrigLen awareness.
+	r.Process(ebpf.Event{
+		TsNs: 10_000, ConnSeq: 13, Tgid: 3000, FD: 8,
+		EventType: ebpf.EventConnOpen, Comm: "api-server",
+		Tuple: ebpf.SockTuple{Role: ebpf.RoleClient},
+	})
+	q := append([]byte{0x03}, []byte("SELECT * FROM orders")...)
+	qPkt := append([]byte{byte(len(q)), 0x00, 0x00, 0x00}, q...)
+	r.Process(ebpf.Event{
+		TsNs: 1_000_000, ConnSeq: 13, Tgid: 3000, FD: 8,
+		EventType: ebpf.EventDataTX, OrigLen: uint32(len(qPkt)), Payload: qPkt,
+	})
+	partialResp := []byte{0x01, 0x00, 0x00, 0x01, 0x02}
+	truncTxns := r.Process(ebpf.Event{
+		TsNs: 70_000_000, ConnSeq: 13, Tgid: 3000, FD: 8,
+		EventType: ebpf.EventDataRX, OrigLen: 4096, Payload: partialResp,
+	})
+	if len(truncTxns) != 1 || !truncTxns[0].IsSlow || truncTxns[0].Protocol != protocol.ProtoMySQL {
+		t.Fatalf("expected truncated MySQL ResultSet to complete via Reassembler, got %+v", truncTxns)
+	}
 }

@@ -145,7 +145,13 @@ func (r *Reassembler) Process(evt ebpf.Event) []protocol.Transaction {
 			prevOverflows = hp.Overflows
 		}
 
-		txns, err := st.parser.Feed(dir, st.tuple.Role, evt.Payload, evt.TsNs)
+		var txns []protocol.Transaction
+		var err error
+		if ta, ok := st.parser.(protocol.TruncationAwareParser); ok {
+			txns, err = ta.FeedChunk(dir, st.tuple.Role, evt.Payload, evt.OrigLen, evt.TsNs)
+		} else {
+			txns, err = st.parser.Feed(dir, st.tuple.Role, evt.Payload, evt.TsNs)
+		}
 		if rep, ok := st.parser.(protocol.OverflowReporter); ok {
 			if cur := rep.OverflowCount(); cur > prevOverflows {
 				r.stats.StreamOverflows += cur - prevOverflows

@@ -110,6 +110,20 @@ func TestParser_MalformedInputNoPanic(t *testing.T) {
 	}
 }
 
+func TestParser_OrigLenTruncationResync(t *testing.T) {
+	p := NewParser()
+	// Kernel captured only first part of a 4096-byte POST body (dropped = 4096 - len(part)).
+	part := []byte("POST /upload HTTP/1.1\r\nContent-Length: 4000\r\n\r\n" + "aaaa")
+	_, _ = p.FeedChunk(protocol.DirRX, ebpf.RoleServer, part, 4047, 100)
+
+	// Next Keep-Alive request must parse cleanly without being swallowed by skipReq.
+	_, _ = p.FeedChunk(protocol.DirRX, ebpf.RoleServer, []byte("GET /fast HTTP/1.1\r\nHost: h\r\n\r\n"), 31, 200)
+	txns, _ := p.Feed(protocol.DirTX, ebpf.RoleServer, []byte("HTTP/1.1 200 OK\r\n\r\nHTTP/1.1 200 OK\r\n\r\n"), 300)
+	if len(txns) != 2 || txns[0].Endpoint != "/upload" || txns[1].Endpoint != "/fast" {
+		t.Fatalf("expected /upload and /fast after truncation resync, got %+v", txns)
+	}
+}
+
 func FuzzParse(f *testing.F) {
 	f.Add([]byte("GET /fast HTTP/1.1\r\nHost: x\r\n\r\n"), []byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
 	f.Add([]byte("POST /a/1 HTTP/1.1\r\nContent-Length: 5\r\n\r\n12345"), []byte("HTTP/1.1 502 Bad Gateway\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"))

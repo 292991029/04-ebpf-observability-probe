@@ -77,6 +77,26 @@ func TestParser_InlinePingAndBulkArrayReplies(t *testing.T) {
 	}
 }
 
+func TestParser_OrigLenTruncatedSetAndBulkReply(t *testing.T) {
+	p := NewParser()
+	// Truncated large SET command (cmd + key visible, value truncated).
+	partialSet := []byte("*3\r\n$3\r\nSET\r\n$10\r\nuser:99:ok\r\n$4096\r\nabcd")
+	_, _ = p.FeedChunk(protocol.DirTX, ebpf.RoleClient, partialSet, 4128, 100)
+
+	// Reply OK completes the SET.
+	txns, _ := p.Feed(protocol.DirRX, ebpf.RoleClient, []byte("+OK\r\n"), 200)
+	if len(txns) != 1 || txns[0].Endpoint != "SET user:*" {
+		t.Fatalf("expected SET user:* despite value truncation, got %+v", txns)
+	}
+
+	// Truncated large GET bulk reply.
+	_, _ = p.Feed(protocol.DirTX, ebpf.RoleClient, []byte("*2\r\n$3\r\nGET\r\n$10\r\nuser:99:ok\r\n"), 300)
+	txns, _ = p.FeedChunk(protocol.DirRX, ebpf.RoleClient, []byte("$4096\r\npartial"), 4104, 600)
+	if len(txns) != 1 || txns[0].Endpoint != "GET user:*" || txns[0].LatencyNs != 300 {
+		t.Fatalf("expected GET user:* completed on truncated bulk reply, got %+v", txns)
+	}
+}
+
 func FuzzParse(f *testing.F) {
 	f.Add([]byte("*2\r\n$3\r\nGET\r\n$6\r\nuser:1\r\n"), []byte("$5\r\nhello\r\n"))
 	f.Add([]byte("PING\r\n"), []byte("-ERR boom\r\n"))

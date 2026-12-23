@@ -46,21 +46,26 @@ func (p *Parser) OverflowCount() uint64 {
 }
 
 func (p *Parser) Feed(dir protocol.Direction, role ebpf.ConnRole, data []byte, tsNs uint64) ([]protocol.Transaction, error) {
+	return p.FeedChunk(dir, role, data, uint32(len(data)), tsNs)
+}
+
+func (p *Parser) FeedChunk(dir protocol.Direction, role ebpf.ConnRole, data []byte, origLen uint32, tsNs uint64) ([]protocol.Transaction, error) {
 	if len(data) == 0 {
 		return nil, nil
 	}
 
+	truncated := int(origLen) > len(data)
 	isReq := (role == ebpf.RoleClient && dir == protocol.DirTX) ||
 		(role != ebpf.RoleClient && dir == protocol.DirRX)
 
 	if isReq {
 		p.appendBounded(&p.reqBuf, data)
-		p.parseCommands(tsNs)
+		p.parseCommands(tsNs, truncated)
 		return nil, nil
 	}
 
 	p.appendBounded(&p.respBuf, data)
-	return p.parseReplies(tsNs), nil
+	return p.parseReplies(tsNs, truncated), nil
 }
 
 func (p *Parser) appendBounded(buf *[]byte, data []byte) {
@@ -71,11 +76,17 @@ func (p *Parser) appendBounded(buf *[]byte, data []byte) {
 	*buf = append(*buf, data...)
 }
 
-func (p *Parser) parseCommands(tsNs uint64) {
+func (p *Parser) parseCommands(tsNs uint64, truncated bool) {
 	for len(p.reqBuf) > 0 {
 		if p.reqBuf[0] == '*' {
 			args, consumed, ok := parseRESPArray(p.reqBuf)
 			if !ok {
+				if truncated && len(args) >= 1 {
+					// Large SET value was truncated by the kernel cap; still enqueue cmd+key and drop tail.
+					p.enqueueCommand(args, tsNs)
+					p.reqBuf = p.reqBuf[:0]
+					return
+				}
 				// Resync past corrupt header if it does not look like a partial frame.
 				if consumed > 0 {
 					p.reqBuf = p.reqBuf[consumed:]
@@ -130,11 +141,29 @@ func cmdTakesKey(cmd string) bool {
 	}
 }
 
-func (p *Parser) parseReplies(tsNs uint64) []protocol.Transaction {
+func (p *Parser) parseReplies(tsNs uint64, truncated bool) []protocol.Transaction {
 	var txns []protocol.Transaction
 	for len(p.respBuf) > 0 {
 		isErr, consumed, ok := consumeRESPValue(p.respBuf)
 		if !ok {
+			if truncated && len(p.pending) > 0 && p.respBuf[0] == '$' {
+				req := p.pending[0]
+				p.pending = p.pending[1:]
+				var latency uint64
+				if tsNs >= req.tsNs {
+					latency = tsNs - req.tsNs
+				}
+				txns = append(txns, protocol.Transaction{
+					Protocol:    protocol.ProtoRedis,
+					Method:      req.cmd,
+					Endpoint:    req.endpoint,
+					IsError:     false,
+					LatencyNs:   latency,
+					TimestampNs: tsNs,
+				})
+				p.respBuf = p.respBuf[:0]
+				return txns
+			}
 			if consumed > 0 {
 				p.respBuf = p.respBuf[consumed:]
 				continue
@@ -197,7 +226,7 @@ func parseRESPArray(buf []byte) ([]string, int, bool) {
 		dataStart := pos + lenEnd + 2
 		dataEnd := dataStart + strLen
 		if dataEnd+2 > len(buf) {
-			return nil, 0, false
+			return args, 0, false
 		}
 		// Only retain command name and first key argument; ignore large SET values.
 		if i < 2 {

@@ -86,10 +86,15 @@ func (p *Parser) OverflowCount() uint64 {
 }
 
 func (p *Parser) Feed(dir protocol.Direction, role ebpf.ConnRole, data []byte, tsNs uint64) ([]protocol.Transaction, error) {
+	return p.FeedChunk(dir, role, data, uint32(len(data)), tsNs)
+}
+
+func (p *Parser) FeedChunk(dir protocol.Direction, role ebpf.ConnRole, data []byte, origLen uint32, tsNs uint64) ([]protocol.Transaction, error) {
 	if len(data) == 0 {
 		return nil, nil
 	}
 
+	truncated := int(origLen) > len(data)
 	isReq := (role == ebpf.RoleClient && dir == protocol.DirTX) ||
 		(role != ebpf.RoleClient && dir == protocol.DirRX)
 
@@ -106,7 +111,17 @@ func (p *Parser) Feed(dir protocol.Direction, role ebpf.ConnRole, data []byte, t
 	}
 
 	p.appendBounded(&p.respBuf, data)
-	return p.parseResponses(tsNs), nil
+	txns := p.parseResponses(tsNs)
+	// If the kernel truncated a large ResultSet before its trailing EOF/OK packet,
+	// complete the pending query immediately instead of stalling until the next command.
+	if truncated && (p.phase == phaseColumnDefs || p.phase == phasePostColDefs || p.phase == phaseRows) && len(p.pending) > 0 {
+		q := p.pending[0]
+		p.pending = p.pending[1:]
+		txns = append(txns, p.buildTxn(q, 0, false, tsNs))
+		p.respBuf = p.respBuf[:0]
+		p.resetPhaseForNext()
+	}
+	return txns, nil
 }
 
 func (p *Parser) appendBounded(buf *[]byte, data []byte) {

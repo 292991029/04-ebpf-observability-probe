@@ -54,19 +54,48 @@ func (p *Parser) Reset() {
 }
 
 func (p *Parser) Feed(dir protocol.Direction, role ebpf.ConnRole, data []byte, tsNs uint64) ([]protocol.Transaction, error) {
+	return p.FeedChunk(dir, role, data, uint32(len(data)), tsNs)
+}
+
+func (p *Parser) FeedChunk(dir protocol.Direction, role ebpf.ConnRole, data []byte, origLen uint32, tsNs uint64) ([]protocol.Transaction, error) {
 	if len(data) == 0 {
 		return nil, nil
+	}
+
+	dropped := 0
+	if int(origLen) > len(data) {
+		dropped = int(origLen) - len(data)
 	}
 
 	isReq := isRequestDirection(dir, role)
 	if isReq {
 		p.appendBounded(&p.reqBuf, data, &p.skipReq, nil)
 		p.parseRequests(tsNs)
+		if dropped > 0 && p.skipReq > 0 {
+			p.skipReq -= dropped
+			if p.skipReq < 0 {
+				p.skipReq = 0
+			}
+		}
 		return nil, nil
 	}
 
 	p.appendBounded(&p.respBuf, data, &p.skipResp, &p.chunkedRes)
-	return p.parseResponses(tsNs), nil
+	txns := p.parseResponses(tsNs)
+	if dropped > 0 {
+		if p.skipResp > 0 {
+			p.skipResp -= dropped
+			if p.skipResp < 0 {
+				p.skipResp = 0
+			}
+		}
+		if p.chunkedRes {
+			// Terminator chunk may have been dropped by kernel payload cap.
+			p.chunkedRes = false
+			p.respBuf = p.respBuf[:0]
+		}
+	}
+	return txns, nil
 }
 
 func isRequestDirection(dir protocol.Direction, role ebpf.ConnRole) bool {

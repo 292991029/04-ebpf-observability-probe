@@ -171,6 +171,21 @@ func TestParser_PreparedStatementWithParamAndColDefs(t *testing.T) {
 	}
 }
 
+func TestParser_OrigLenTruncatedResultSet(t *testing.T) {
+	p := NewParser(50_000_000)
+	query := append([]byte{cmdQuery}, []byte("SELECT * FROM orders")...)
+	_, _ = p.Feed(protocol.DirTX, ebpf.RoleClient, mysqlPkt(0, query), 10_000_000)
+
+	// Only column count + first column def fit in 1024B sample; origLen is much larger.
+	var partial []byte
+	partial = append(partial, mysqlPkt(1, []byte{0x02})...)
+	partial = append(partial, mysqlPkt(2, []byte{0x03, 'd', 'e', 'f'})...)
+	txns, _ := p.FeedChunk(protocol.DirRX, ebpf.RoleClient, partial, 4096, 80_000_000)
+	if len(txns) != 1 || !txns[0].IsSlow || txns[0].Endpoint != "SELECT * FROM orders" {
+		t.Fatalf("expected truncated ResultSet to complete as slow query, got %+v", txns)
+	}
+}
+
 func FuzzParse(f *testing.F) {
 	f.Add(mysqlPkt(0, append([]byte{cmdQuery}, []byte("SELECT 1")...)), mysqlPkt(1, []byte{0x00, 0x00}))
 	f.Add(mysqlPkt(0, append([]byte{cmdQuery}, []byte("BAD")...)), mysqlPkt(1, []byte{0xFF, 0x10, 0x04}))

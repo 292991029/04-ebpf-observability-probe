@@ -61,3 +61,9 @@ type Parser interface {
 type OverflowReporter interface {
 	OverflowCount() uint64
 }
+
+// TruncationAwareParser is optionally implemented by parsers that can account for
+// kernel payload truncation (origLen > len(data)) without losing stream framing.
+type TruncationAwareParser interface {
+	FeedChunk(dir Direction, role ebpf.ConnRole, data []byte, origLen uint32, tsNs uint64) ([]Transaction, error)
+}

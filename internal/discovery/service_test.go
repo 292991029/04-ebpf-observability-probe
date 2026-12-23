@@ -45,3 +45,16 @@ func TestServiceResolver_EndpointsAndFallback(t *testing.T) {
 		t.Fatalf("comm fallback = %q, want nginx", got)
 	}
 }
+
+func TestServiceResolver_CacheBounds(t *testing.T) {
+	r := NewServiceResolver()
+	for i := 0; i < maxTgidCache+50; i++ {
+		_ = r.ResolveProcess(uint64(i+1), uint32(i+1), "short-lived")
+	}
+	if len(r.byTgid) > maxTgidCache {
+		t.Fatalf("byTgid exceeded bound: %d > %d", len(r.byTgid), maxTgidCache)
+	}
+	if len(r.byCgroup) > maxCgroupCache {
+		t.Fatalf("byCgroup exceeded bound: %d > %d", len(r.byCgroup), maxCgroupCache)
+	}
+}

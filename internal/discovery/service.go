@@ -13,6 +13,12 @@ var (
 	reContainerPath  = regexp.MustCompile(`/(?:docker|containerd|kubepods)/([0-9a-fA-F]{12,64})(?:/|$)`)
 )
 
+const (
+	maxCgroupCache   = 4096
+	maxTgidCache     = 8192
+	maxEndpointCache = 2048
+)
+
 // ParseContainerIDFromCgroup extracts a 12-char container short ID from /proc/<pid>/cgroup content.
 func ParseContainerIDFromCgroup(content string) string {
 	for _, line := range strings.Split(content, "\n") {
@@ -61,6 +67,9 @@ func (r *ServiceResolver) RegisterEndpoint(addrPort string, name string) {
 		return
 	}
 	r.mu.Lock()
+	if _, exists := r.byEndpoint[addrPort]; !exists && len(r.byEndpoint) >= maxEndpointCache {
+		clear(r.byEndpoint)
+	}
 	r.byEndpoint[addrPort] = name
 	r.mu.Unlock()
 }
@@ -98,9 +107,15 @@ func (r *ServiceResolver) ResolveProcess(cgroupID uint64, tgid uint32, comm stri
 
 	r.mu.Lock()
 	if cgroupID != 0 {
+		if _, exists := r.byCgroup[cgroupID]; !exists && len(r.byCgroup) >= maxCgroupCache {
+			clear(r.byCgroup)
+		}
 		r.byCgroup[cgroupID] = resolved
 	}
 	if tgid != 0 {
+		if _, exists := r.byTgid[tgid]; !exists && len(r.byTgid) >= maxTgidCache {
+			clear(r.byTgid)
+		}
 		r.byTgid[tgid] = resolved
 	}
 	r.mu.Unlock()
