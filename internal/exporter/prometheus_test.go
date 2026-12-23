@@ -61,6 +61,21 @@ func TestExporter_ContractMetricsAndDeltas(t *testing.T) {
 	}
 }
 
+func TestExporter_DebugStatusEndpoint(t *testing.T) {
+	exp := New()
+	exp.SetStatusProvider(func() any {
+		return map[string]any{"mode": "l7", "seeded_conns": 5}
+	})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/debug/status", nil)
+	exp.routes(req.Context()).ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"seeded_conns":5`) {
+		t.Fatalf("unexpected /debug/status response: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestEndpointLimitAlsoBoundsExportedSeries(t *testing.T) {
 	exp := New()
 	agg := aggregator.New(aggregator.WithMaxEndpoints(2))

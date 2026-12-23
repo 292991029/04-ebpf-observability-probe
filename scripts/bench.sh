@@ -39,7 +39,7 @@ P99_A="${BENCH_P99}"
 echo "==> Starting probe in headless mode..."
 sudo -v
 BENCH_DIR="$(mktemp -d)"
-sudo -n "${BIN}" --headless --metrics-addr :9090 >"$BENCH_DIR/probe.log" 2>&1 &
+sudo -n "${BIN}" --headless --redact-logs --metrics-addr 127.0.0.1:9090 >"$BENCH_DIR/probe.log" 2>&1 &
 WRAP_PID=$!
 
 cleanup() {

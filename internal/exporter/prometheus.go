@@ -2,6 +2,7 @@ package exporter
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"sync"
@@ -35,6 +36,7 @@ type Exporter struct {
 	mu             sync.Mutex
 	lastKernel     ebpf.Stats
 	lastCardOverfl uint64
+	statusFn       func() any
 }
 
 func New() *Exporter {
@@ -158,6 +160,13 @@ func (e *Exporter) Handler() http.Handler {
 	return promhttp.HandlerFor(e.registry, promhttp.HandlerOpts{})
 }
 
+// SetStatusProvider registers a callback served as JSON on /debug/status.
+func (e *Exporter) SetStatusProvider(fn func() any) {
+	e.mu.Lock()
+	e.statusFn = fn
+	e.mu.Unlock()
+}
+
 func (e *Exporter) routes(ctx context.Context) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", e.Handler())
@@ -167,6 +176,20 @@ func (e *Exporter) routes(ctx context.Context) http.Handler {
 			return
 		}
 		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("/debug/status", func(w http.ResponseWriter, _ *http.Request) {
+		e.mu.Lock()
+		fn := e.statusFn
+		e.mu.Unlock()
+
+		var payload any = map[string]string{"status": "ok"}
+		if fn != nil {
+			if v := fn(); v != nil {
+				payload = v
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(payload)
 	})
 	return mux
 }

@@ -122,6 +122,7 @@ func main() {
 		workers        int
 		seedExisting   bool
 		dedupSameHost  bool
+		redactLogs     bool
 		headless       bool
 		logLevel       string
 	)
@@ -139,11 +140,12 @@ func main() {
 	flag.DurationVar(&slowSQL, "slow-sql", 50*time.Millisecond, "MySQL slow query threshold")
 	flag.DurationVar(&idleTimeout, "idle-timeout", 60*time.Second, "Idle connection GC timeout in l7 mode")
 	flag.DurationVar(&window, "window", 10*time.Second, "Rolling aggregation window for TUI")
-	flag.StringVar(&metricsAddr, "metrics-addr", ":9090", "Prometheus /metrics listen address (empty to disable)")
+	flag.StringVar(&metricsAddr, "metrics-addr", "127.0.0.1:9090", "Prometheus /metrics listen address (loopback default; empty to disable)")
 	flag.StringVar(&snapshotOut, "snapshot-out", "", "Write completed L7 aggregate windows to a new JSONL file (disabled by default)")
 	flag.IntVar(&workers, "workers", defaultWorkers, "Number of sharded L7 parser worker goroutines (1-16)")
 	flag.BoolVar(&seedExisting, "seed-existing", true, "Seed pre-existing ESTABLISHED TCP sockets from /proc on startup")
 	flag.BoolVar(&dedupSameHost, "dedup-same-host", false, "Suppress mirrored client-side HTTP/L7 transactions when local server side is observed")
+	flag.BoolVar(&redactLogs, "redact-logs", false, "Suppress per-request plaintext lines in headless stdout mode")
 	flag.BoolVar(&headless, "headless", false, "Disable TUI and emit plain text logs (auto-enabled without TTY)")
 	flag.StringVar(&logLevel, "log-level", "info", "Log level: debug, info, warn, error")
 	flag.Parse()
@@ -240,6 +242,34 @@ func main() {
 		tlsLibs:    loader.AttachedTLSPaths(),
 	}
 	provider.setHealth(ebpf.Stats{}, stream.Stats{}, 0, diagnosis.OnlineStatus{})
+	exp.SetStatusProvider(func() any {
+		st, _ := loader.ReadStats()
+		rs := reasm.Stats()
+		var diagSt diagnosis.OnlineStatus
+		if onlineDiag != nil {
+			diagSt = onlineDiag.Status()
+		}
+		return map[string]any{
+			"kernel":                provider.kernelInfo,
+			"mode":                  mode,
+			"workers":               reasm.NumShards(),
+			"seeded_conns":          seededConns,
+			"tls_enabled":           tlsFlag != 0,
+			"attached_tls_libs":     provider.tlsLibs,
+			"dedup_same_host":       dedupSameHost,
+			"redact_logs":           redactLogs,
+			"kernel_stats":          st,
+			"stream_stats":          rs,
+			"cardinality_overflows": agg.CardinalityOverflows(),
+			"online_diagnosis": map[string]any{
+				"windows":          diagSt.Windows,
+				"ready":            diagSt.Ready,
+				"active_incidents": diagSt.ActiveIncidents,
+				"total_incidents":  diagSt.TotalIncidents,
+				"headline":         diagSt.Headline,
+			},
+		}
+	})
 
 	if metricsAddr != "" {
 		go func() {
@@ -358,7 +388,7 @@ func main() {
 					key := agg.Record(tx, srcSvc, dstSvc, now)
 					exp.RecordTransaction(tx, key)
 
-					if !useTUI {
+					if !useTUI && !redactLogs {
 						protoName := tx.Protocol.String()
 						if tx.Protocol == protocol.ProtoHTTP1 && tx.IsTLS {
 							protoName = "HTTPS"

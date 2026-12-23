@@ -55,6 +55,7 @@ go run ./cmd/diagnose --demo-normal
 - [持续负载与内存](docs/06-持续负载与内存.md) — 聚合器改动前后对照与 Linux 回环负载
 - [Linux 验收记录](Linux验收.md) — 构建、回环流量、进程内存和挂载回收
 - [后续开发建议与路线图](docs/07-follow-up-recommendations.md) — 当前验证边界矩阵与 P0–P3 优先级建议
+- [安全、隐私与最小权限部署指南](docs/08-security-and-privacy.md) — 暴露面收敛、最小 Capabilities、脱敏边界与上线检查清单
 - [docs/notes/verifier-pitfalls.md](docs/notes/verifier-pitfalls.md) — eBPF Verifier 与内核排错笔记
 - [docs/notes/benchmark-report-template.md](docs/notes/benchmark-report-template.md) — L3 性能压测报告模板
 
@@ -80,15 +81,16 @@ make test-race build
 # 5. 用固定样本检查压测统计，无需运行探针或 wrk
 make test-bench
 
-# 6. 运行 Phase 4 交互式 TUI（非 TTY 或 --headless 自动切换文本流）+ Prometheus :9090/metrics
+# 6. 运行 Phase 4 交互式 TUI（非 TTY 或 --headless 自动切换文本流）+ Prometheus 127.0.0.1:9090/metrics
 sudo ./bin/probe
 # 可选参数：
-# sudo ./bin/probe --headless --metrics-addr :9090 --window 10s --workers 4 --seed-existing=true --dedup-same-host=false
+# sudo ./bin/probe --headless --redact-logs --metrics-addr 127.0.0.1:9090 --window 10s --workers 4 --seed-existing=true --dedup-same-host=false
 # sudo ./bin/probe --enable-tls=true --slow-sql=50ms --ssl-lib=/lib/x86_64-linux-gnu/libssl.so.3
 # sudo ./bin/probe --mode l4 --pid <PID> --cgroup-id <ID> --log-level debug
 
-# 查看 Prometheus 指标
+# 查看 Prometheus 指标与探针自诊断状态
 curl -s http://127.0.0.1:9090/metrics | grep ebpf_probe_
+curl -s http://127.0.0.1:9090/debug/status
 
 # 7. 启动低资源测试靶场（总内存上限 < 500 MiB）并执行轻量冒烟/压测
 make demo-up
