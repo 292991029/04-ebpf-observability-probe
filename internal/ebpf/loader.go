@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
@@ -260,6 +261,40 @@ func (l *Loader) ReadStats() (Stats, error) {
 		total.TLSSuppressed += s.TLSSuppressed
 	}
 	return total, nil
+}
+
+// SeedExistingConns pre-populates conn_info_map with already-ESTABLISHED TCP sockets
+// using UpdateNoExist and high conn_seq IDs so they never collide with kernel next_conn_seq().
+func (l *Loader) SeedExistingConns(conns []discovery.ExistingConn) int {
+	const seedSeqBase uint64 = 1 << 62
+	nowNs := uint64(time.Now().UnixNano())
+	seeded := 0
+	for i, c := range conns {
+		if c.FD < 0 || c.Tgid == 0 {
+			continue
+		}
+		key := ConnKeyABI{
+			Tgid: c.Tgid,
+			FD:   c.FD,
+		}
+		val := ConnInfoABI{
+			ConnSeq: seedSeqBase | uint64(i+1),
+			SockPtr: 0,
+			LastTs:  nowNs,
+			Tuple: SockTupleABI{
+				SrcIP:   c.SrcIP,
+				DstIP:   c.DstIP,
+				SrcPort: c.SrcPort,
+				DstPort: c.DstPort,
+				Family:  c.Family,
+				Role:    c.Role,
+			},
+		}
+		if err := l.objs.ConnInfoMap.Update(&key, &val, ciliumebpf.UpdateNoExist); err == nil {
+			seeded++
+		}
+	}
+	return seeded
 }
 
 // Close releases resources in strict reverse order: reader -> links -> eBPF collection.

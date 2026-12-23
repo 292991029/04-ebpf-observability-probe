@@ -180,4 +180,13 @@ func TestConfigAndStatsLayout(t *testing.T) {
 	if got := binary.Size(Config{}); got != 24 {
 		t.Fatalf("Config size = %d, want 24 (must match C struct probe_config_t)", got)
 	}
+	if got := binary.Size(ConnKeyABI{}); got != 8 {
+		t.Fatalf("ConnKeyABI size = %d, want 8 (must match C struct conn_key_t)", got)
+	}
+	if got := binary.Size(SockTupleABI{}); got != 40 {
+		t.Fatalf("SockTupleABI size = %d, want 40 (must match C struct sock_tuple_t)", got)
+	}
+	if got := binary.Size(ConnInfoABI{}); got != 72 {
+		t.Fatalf("ConnInfoABI size = %d, want 72 (must match C struct conn_info_t)", got)
+	}
 }

@@ -128,6 +128,33 @@ type Config struct {
 	Pad            [3]byte
 }
 
+// ConnKeyABI mirrors C struct conn_key_t (8 bytes, exact field layout).
+type ConnKeyABI struct {
+	Tgid uint32
+	FD   int32
+}
+
+// SockTupleABI mirrors C struct sock_tuple_t (40 bytes, exact field layout).
+type SockTupleABI struct {
+	SrcIP   [16]byte
+	DstIP   [16]byte
+	SrcPort uint16
+	DstPort uint16
+	Family  uint8
+	Role    uint8
+	Pad     [2]byte
+}
+
+// ConnInfoABI mirrors C struct conn_info_t (72 bytes, exact field layout).
+type ConnInfoABI struct {
+	ConnSeq uint64
+	SockPtr uint64
+	LastTs  uint64
+	Tuple   SockTupleABI
+	IsTLS   uint8
+	Pad     [7]byte
+}
+
 var (
 	ErrTruncatedHeader = errors.New("ebpf event buffer shorter than 104-byte header")
 	ErrPayloadTooLarge = errors.New("ebpf event payload_len exceeds MaxPayloadSize")
