@@ -1,12 +1,66 @@
 package aggregator
 
 import (
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/mini-pixie/ebpf-observability-probe/internal/protocol"
 )
+
+func TestIdleEndpointSkipsScratchHistogram(t *testing.T) {
+	var buckets [1]bucket
+	New().recordBucket(buckets[:], 0, 1000, false)
+	var scratch histogramScratch
+	count, errs, hist := scratch.mergeBuckets(buckets[:], 1, 5)
+	if count != 0 || errs != 0 || hist != nil {
+		t.Fatal("expired series should not allocate a merged histogram")
+	}
+}
+
+func TestClosedWindowDoesNotLoseOldestBucketOrIncludeNext(t *testing.T) {
+	a := New(WithCompletedWindow(), WithWindowSeconds(2))
+	for i := int64(0); i < 3; i++ {
+		tx := protocol.Transaction{Protocol: protocol.ProtoHTTP1, Endpoint: "/smoke", IsError: i == 2}
+		a.Record(tx, "test", "local", time.Unix(100+i, 0))
+	}
+	for i, wantErrors := range []uint64{0, 1} {
+		s := a.Snapshot(time.Unix(int64(101+i), 0))
+		if len(s.Edges) != 1 || len(s.Endpoints) != 1 || s.Edges[0].Count != 2 ||
+			s.Endpoints[0].Count != 2 || s.Edges[0].Errors != wantErrors || s.Endpoints[0].Errors != wantErrors {
+			t.Fatalf("unexpected window %d: %+v", i, s)
+		}
+	}
+}
+
+func TestOverflowCollapsesAcrossServicesAndProtocols(t *testing.T) {
+	a := New(WithMaxEndpoints(1))
+	// Fill the edge budget without allocating a histogram for each service.
+	for i := 0; i < MaxEdgeKeys; i++ {
+		a.edges[EdgeKey{SrcService: strconv.Itoa(i)}] = &edgeSeries{}
+	}
+	now := time.Unix(1000, 0)
+	tx := protocol.Transaction{Protocol: protocol.ProtoRedis, Method: "GET"}
+	first := a.Record(tx, "client", "cache", now)
+	if first.Endpoint != "GET" {
+		t.Fatal("missing endpoint should use method")
+	}
+	for i := 0; i < 24; i++ {
+		tx.Protocol = protocol.Protocol(1 + i%3)
+		key := a.Record(tx, "src"+strconv.Itoa(i), "dst"+strconv.Itoa(i), now)
+		if key.Endpoint != OverflowEndpoint || key.Service != OverflowEndpoint || key.Protocol != OverflowEndpoint {
+			t.Fatalf("not fully collapsed: %+v", key)
+		}
+	}
+	if len(a.endpoints) != 2 || len(a.edges) != MaxEdgeKeys+1 || len(a.hotKeys) != 2 {
+		t.Fatalf("unbounded maps: %d, %d, %d", len(a.endpoints), len(a.edges), len(a.hotKeys))
+	}
+	tx.Protocol = protocol.ProtoRedis
+	if got := a.Record(tx, "client", "cache", now); got != first || a.CardinalityOverflows() != 24 {
+		t.Fatalf("existing key no longer tracked separately: %+v", got)
+	}
+}
 
 func TestAggregator_PercentilesWindowAndOverflow(t *testing.T) {
 	a := New(WithWindowSeconds(5), WithMaxEndpoints(2))
@@ -101,5 +155,47 @@ func TestAggregator_ConcurrentRaceFree(t *testing.T) {
 	snap := a.Snapshot(now)
 	if len(snap.Endpoints) != 1 || snap.Endpoints[0].Count != 800 {
 		t.Fatalf("expected 800 total recorded requests, got %+v", snap.Endpoints)
+	}
+}
+
+func TestAggregator_HotKeysExpireAndCompletedWindow(t *testing.T) {
+	a := New(WithWindowSeconds(3), WithCompletedWindow())
+	base := time.Unix(3000, 0)
+
+	// Record Redis requests across 3 consecutive seconds [3000, 3002].
+	for i := 0; i < 3; i++ {
+		a.Record(protocol.Transaction{
+			Protocol:  protocol.ProtoRedis,
+			Method:    "GET",
+			Endpoint:  "GET user:*",
+			LatencyNs: 300_000,
+		}, "api-server", "redis", base.Add(time.Duration(i)*time.Second))
+	}
+
+	// Next window's first second starts at 3003; extra slot keeps 3000 intact for completed-window read.
+	a.Record(protocol.Transaction{
+		Protocol:  protocol.ProtoRedis,
+		Method:    "GET",
+		Endpoint:  "GET user:*",
+		LatencyNs: 300_000,
+	}, "api-server", "redis", base.Add(3*time.Second))
+
+	completed := a.Snapshot(base.Add(3*time.Second - time.Nanosecond))
+	if len(completed.HotKeys) != 1 || completed.HotKeys[0].Count != 3 {
+		t.Fatalf("expected completed window hotkey count=3, got %+v", completed.HotKeys)
+	}
+
+	// Advance far enough to expire all 4 slots (windowSec + 1).
+	a.Expire(base.Add(10 * time.Second))
+	afterExpire := a.Snapshot(base.Add(10 * time.Second))
+	if len(afterExpire.HotKeys) != 0 {
+		t.Fatalf("expected hotkeys cleared after expire, got %+v", afterExpire.HotKeys)
+	}
+	for _, buckets := range a.hotKeys {
+		for _, b := range buckets {
+			if b.count != 0 {
+				t.Fatalf("expected raw expired hotkey bucket reset to 0, got %+v", b)
+			}
+		}
 	}
 }

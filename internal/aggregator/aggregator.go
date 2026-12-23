@@ -19,6 +19,8 @@ const (
 	MaxRecentTxns    = 100
 	MaxSlowItems     = 100
 	OverflowEndpoint = "__overflow__"
+	// Avoid a full HDR array per second for infrequently accessed routes.
+	sparseLimit = 128
 )
 
 type EndpointKey struct {
@@ -95,6 +97,7 @@ type bucket struct {
 	sec      int64
 	count    uint64
 	errCount uint64
+	samples  []uint32
 	hist     *hdrhistogram.Histogram
 }
 
@@ -130,11 +133,19 @@ func WithMaxEndpoints(max int) Option {
 	}
 }
 
+// WithCompletedWindow keeps the oldest second until the next window's first
+// second has finished. A writer can then export [end-window, end) while new
+// requests are already being recorded. The normal TUI needs no extra slot.
+func WithCompletedWindow() Option {
+	return func(a *Aggregator) { a.keepPreviousSecond = true }
+}
+
 // Aggregator tracks rolling-window HDR histograms, service topology edges,
 // slow queries, Redis hot keys, and recent live transactions.
 type Aggregator struct {
 	mu                   sync.RWMutex
 	windowSec            int
+	keepPreviousSecond   bool
 	maxEndpoints         int
 	endpoints            map[EndpointKey]*endpointSeries
 	edges                map[EdgeKey]*edgeSeries
@@ -180,7 +191,9 @@ func protocolLabel(tx protocol.Transaction) string {
 	return tx.Protocol.String()
 }
 
-func (a *Aggregator) Record(tx protocol.Transaction, srcService, dstService string, now time.Time) {
+// Record returns the bounded label set for this transaction. Exporters must
+// reuse this key so that the in-memory and Prometheus series stay in sync.
+func (a *Aggregator) Record(tx protocol.Transaction, srcService, dstService string, now time.Time) EndpointKey {
 	sec := now.Unix()
 	latUs := clampLatencyUs(tx.LatencyNs)
 	proto := protocolLabel(tx)
@@ -203,14 +216,16 @@ func (a *Aggregator) Record(tx protocol.Transaction, srcService, dstService stri
 	ek := EndpointKey{Service: dstService, Protocol: proto, Endpoint: endpoint}
 	if _, exists := a.endpoints[ek]; !exists && len(a.endpoints) >= a.maxEndpoints {
 		a.cardinalityOverflows++
-		ek.Endpoint = OverflowEndpoint
+		// One shared bucket beyond the detailed series limit. Keeping the
+		// service or protocol would allow every new service to allocate one.
+		ek = EndpointKey{Service: OverflowEndpoint, Protocol: OverflowEndpoint, Endpoint: OverflowEndpoint}
 	}
 	es := a.ensureEndpointSeries(ek)
 	a.recordBucket(es.buckets, sec, latUs, tx.IsError)
 
 	edgeKey := EdgeKey{SrcService: srcService, DstService: dstService, Protocol: proto}
 	if _, exists := a.edges[edgeKey]; !exists && len(a.edges) >= MaxEdgeKeys {
-		edgeKey.DstService = OverflowEndpoint
+		edgeKey = EdgeKey{SrcService: OverflowEndpoint, DstService: OverflowEndpoint, Protocol: OverflowEndpoint}
 	}
 	edge := a.ensureEdgeSeries(edgeKey)
 	if tx.IsTLS {
@@ -220,9 +235,9 @@ func (a *Aggregator) Record(tx protocol.Transaction, srcService, dstService stri
 
 	if tx.Protocol == protocol.ProtoRedis {
 		hk := a.ensureHotKeyBuckets(ek)
-		idx := int(sec % int64(a.windowSec))
+		idx := int(sec % int64(len(hk)))
 		if idx < 0 {
-			idx += a.windowSec
+			idx += len(hk)
 		}
 		if hk[idx].sec != sec {
 			hk[idx].sec = sec
@@ -247,6 +262,7 @@ func (a *Aggregator) Record(tx protocol.Transaction, srcService, dstService stri
 	if tx.IsSlow || (tx.Protocol == protocol.ProtoMySQL && tx.IsError) {
 		appendRing(&a.slow, live, MaxSlowItems)
 	}
+	return ek
 }
 
 func (a *Aggregator) CardinalityOverflows() uint64 {
@@ -262,9 +278,11 @@ func (a *Aggregator) Snapshot(now time.Time) Snapshot {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 
+	// The workspace belongs to this reader, and is reused across all series.
+	var scratch histogramScratch
 	endpoints := make([]EndpointStat, 0, len(a.endpoints))
 	for k, series := range a.endpoints {
-		count, errs, merged := mergeBuckets(series.buckets, cutoff)
+		count, errs, merged := scratch.mergeBuckets(series.buckets, cutoff, now.Unix())
 		if count == 0 {
 			continue
 		}
@@ -284,7 +302,7 @@ func (a *Aggregator) Snapshot(now time.Time) Snapshot {
 
 	edges := make([]EdgeStat, 0, len(a.edges))
 	for k, series := range a.edges {
-		count, errs, merged := mergeBuckets(series.buckets, cutoff)
+		count, errs, merged := scratch.mergeBuckets(series.buckets, cutoff, now.Unix())
 		if count == 0 {
 			continue
 		}
@@ -307,7 +325,7 @@ func (a *Aggregator) Snapshot(now time.Time) Snapshot {
 	for k, buckets := range a.hotKeys {
 		var count uint64
 		for _, b := range buckets {
-			if b.sec >= cutoff {
+			if b.sec >= cutoff && b.sec <= now.Unix() {
 				count += b.count
 			}
 		}
@@ -339,11 +357,18 @@ func (a *Aggregator) Snapshot(now time.Time) Snapshot {
 	}
 }
 
+func (a *Aggregator) slots() int {
+	if a.keepPreviousSecond {
+		return a.windowSec + 1
+	}
+	return a.windowSec
+}
+
 func (a *Aggregator) ensureEndpointSeries(k EndpointKey) *endpointSeries {
 	if s, ok := a.endpoints[k]; ok {
 		return s
 	}
-	s := &endpointSeries{buckets: make([]bucket, a.windowSec)}
+	s := &endpointSeries{buckets: make([]bucket, a.slots())}
 	a.endpoints[k] = s
 	return s
 }
@@ -352,7 +377,7 @@ func (a *Aggregator) ensureEdgeSeries(k EdgeKey) *edgeSeries {
 	if s, ok := a.edges[k]; ok {
 		return s
 	}
-	s := &edgeSeries{buckets: make([]bucket, a.windowSec)}
+	s := &edgeSeries{buckets: make([]bucket, a.slots())}
 	a.edges[k] = s
 	return s
 }
@@ -361,42 +386,95 @@ func (a *Aggregator) ensureHotKeyBuckets(k EndpointKey) []counterBucket {
 	if b, ok := a.hotKeys[k]; ok {
 		return b
 	}
-	b := make([]counterBucket, a.windowSec)
+	b := make([]counterBucket, a.slots())
 	a.hotKeys[k] = b
 	return b
 }
 
 func (a *Aggregator) recordBucket(buckets []bucket, sec int64, latUs int64, isErr bool) {
-	idx := int(sec % int64(a.windowSec))
+	idx := int(sec % int64(len(buckets)))
 	if idx < 0 {
-		idx += a.windowSec
+		idx += len(buckets)
 	}
 	b := &buckets[idx]
-	if b.hist == nil {
-		b.hist = hdrhistogram.New(MinLatencyUs, MaxLatencyUs, SigFigs)
-		b.sec = sec
-	} else if b.sec != sec {
-		b.hist.Reset()
-		b.sec = sec
-		b.count = 0
-		b.errCount = 0
+	if b.sec != sec {
+		// Do not keep a one-off burst's large histogram on a quiet route.
+		*b = bucket{sec: sec, samples: b.samples[:0]}
 	}
 	b.count++
 	if isErr {
 		b.errCount++
 	}
+	if b.hist == nil {
+		if len(b.samples) < sparseLimit {
+			// Record() clamps to [1, 60,000,000] microseconds.
+			b.samples = append(b.samples, uint32(latUs))
+			return
+		}
+		b.hist = hdrhistogram.New(MinLatencyUs, MaxLatencyUs, SigFigs)
+		for _, v := range b.samples {
+			_ = b.hist.RecordValue(int64(v))
+		}
+		b.samples = nil
+	}
 	_ = b.hist.RecordValue(latUs)
 }
 
-func mergeBuckets(buckets []bucket, cutoff int64) (uint64, uint64, *hdrhistogram.Histogram) {
+// Expire releases samples even when a series stops receiving traffic. Keep
+// its label reserved so the Prometheus series budget stays bounded over time.
+func (a *Aggregator) Expire(now time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	oldest := now.Unix() - int64(a.slots()) + 1
+	clearExpired := func(buckets []bucket) {
+		for i := range buckets {
+			if buckets[i].count != 0 && buckets[i].sec < oldest {
+				buckets[i] = bucket{}
+			}
+		}
+	}
+	for _, series := range a.endpoints {
+		clearExpired(series.buckets)
+	}
+	for _, series := range a.edges {
+		clearExpired(series.buckets)
+	}
+	for _, buckets := range a.hotKeys {
+		for i := range buckets {
+			if buckets[i].count != 0 && buckets[i].sec < oldest {
+				buckets[i] = counterBucket{}
+			}
+		}
+	}
+}
+
+type histogramScratch struct{ hist *hdrhistogram.Histogram }
+
+func (s *histogramScratch) mergeBuckets(buckets []bucket, cutoff, through int64) (uint64, uint64, *hdrhistogram.Histogram) {
 	var total, errs uint64
-	merged := hdrhistogram.New(MinLatencyUs, MaxLatencyUs, SigFigs)
+	// Most registered endpoints may be idle. Only allocate a scratch
+	// histogram once a bucket in the requested window has data.
+	var merged *hdrhistogram.Histogram
 	for i := range buckets {
 		b := &buckets[i]
-		if b.sec >= cutoff && b.count > 0 && b.hist != nil {
+		if b.sec >= cutoff && b.sec <= through && b.count > 0 {
+			if merged == nil {
+				if s.hist == nil {
+					s.hist = hdrhistogram.New(MinLatencyUs, MaxLatencyUs, SigFigs)
+				} else {
+					s.hist.Reset()
+				}
+				merged = s.hist
+			}
 			total += b.count
 			errs += b.errCount
-			merged.Merge(b.hist)
+			if b.hist != nil {
+				merged.Merge(b.hist)
+			} else {
+				for _, v := range b.samples {
+					_ = merged.RecordValue(int64(v))
+				}
+			}
 		}
 	}
 	return total, errs, merged
