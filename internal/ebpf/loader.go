@@ -85,6 +85,44 @@ func NewLoader(cfg Config) (*Loader, error) {
 		{"kprobe/tcp_close", func() (link.Link, error) {
 			return link.Kprobe("tcp_close", l.objs.KpTcpClose, nil)
 		}},
+		// Phase 2: Syscall payload capture tracepoints (TX)
+		{"tp/sys_enter_write", func() (link.Link, error) {
+			return link.Tracepoint("syscalls", "sys_enter_write", l.objs.TpSysEnterWrite, nil)
+		}},
+		{"tp/sys_exit_write", func() (link.Link, error) {
+			return link.Tracepoint("syscalls", "sys_exit_write", l.objs.TpSysExitWrite, nil)
+		}},
+		{"tp/sys_enter_sendto", func() (link.Link, error) {
+			return link.Tracepoint("syscalls", "sys_enter_sendto", l.objs.TpSysEnterSendto, nil)
+		}},
+		{"tp/sys_exit_sendto", func() (link.Link, error) {
+			return link.Tracepoint("syscalls", "sys_exit_sendto", l.objs.TpSysExitSendto, nil)
+		}},
+		{"tp/sys_enter_writev", func() (link.Link, error) {
+			return link.Tracepoint("syscalls", "sys_enter_writev", l.objs.TpSysEnterWritev, nil)
+		}},
+		{"tp/sys_exit_writev", func() (link.Link, error) {
+			return link.Tracepoint("syscalls", "sys_exit_writev", l.objs.TpSysExitWritev, nil)
+		}},
+		// Phase 2: Syscall payload capture tracepoints (RX)
+		{"tp/sys_enter_read", func() (link.Link, error) {
+			return link.Tracepoint("syscalls", "sys_enter_read", l.objs.TpSysEnterRead, nil)
+		}},
+		{"tp/sys_exit_read", func() (link.Link, error) {
+			return link.Tracepoint("syscalls", "sys_exit_read", l.objs.TpSysExitRead, nil)
+		}},
+		{"tp/sys_enter_recvfrom", func() (link.Link, error) {
+			return link.Tracepoint("syscalls", "sys_enter_recvfrom", l.objs.TpSysEnterRecvfrom, nil)
+		}},
+		{"tp/sys_exit_recvfrom", func() (link.Link, error) {
+			return link.Tracepoint("syscalls", "sys_exit_recvfrom", l.objs.TpSysExitRecvfrom, nil)
+		}},
+		{"tp/sys_enter_readv", func() (link.Link, error) {
+			return link.Tracepoint("syscalls", "sys_enter_readv", l.objs.TpSysEnterReadv, nil)
+		}},
+		{"tp/sys_exit_readv", func() (link.Link, error) {
+			return link.Tracepoint("syscalls", "sys_exit_readv", l.objs.TpSysExitReadv, nil)
+		}},
 	}
 
 	for _, h := range hooks {

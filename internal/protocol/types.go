@@ -1,0 +1,57 @@
+package protocol
+
+import "github.com/mini-pixie/ebpf-observability-probe/internal/ebpf"
+
+type Protocol uint8
+
+const (
+	ProtoUnknown Protocol = iota
+	ProtoHTTP1
+	ProtoRedis
+	ProtoMySQL
+)
+
+func (p Protocol) String() string {
+	switch p {
+	case ProtoHTTP1:
+		return "HTTP"
+	case ProtoRedis:
+		return "REDIS"
+	case ProtoMySQL:
+		return "MYSQL"
+	default:
+		return "UNKNOWN"
+	}
+}
+
+type Direction uint8
+
+const (
+	DirTX Direction = iota
+	DirRX
+)
+
+// Transaction represents a single correlated L7 request/response pair.
+type Transaction struct {
+	Protocol    Protocol
+	Comm        string
+	Tgid        uint32
+	CgroupID    uint64
+	ConnSeq     uint64
+	Tuple       ebpf.SockTuple
+	Method      string
+	Endpoint    string
+	RawTarget   string
+	Host        string
+	StatusCode  int
+	IsError     bool
+	IsTLS       bool
+	LatencyNs   uint64
+	TimestampNs uint64
+}
+
+// Parser consumes raw directional byte chunks for a single connection stream.
+type Parser interface {
+	Feed(dir Direction, role ebpf.ConnRole, data []byte, tsNs uint64) ([]Transaction, error)
+	Reset()
+}

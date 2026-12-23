@@ -29,3 +29,23 @@
 - **根因分析**：Go/Java 运行时在启用 IPv6 的 Linux 主机上默认创建 `AF_INET6` 双栈 Socket，IPv4 目标会被映射为 `::ffff:x.x.x.x` 并走 `tcp_v6_connect`。
 - **修复方式**：内核态同时挂载 `kprobe/tcp_v4_connect` 与 `kprobe/tcp_v6_connect`，事件结构统一使用 16 字节 IP 数组；用户态 `internal/ebpf/abi.go` 通过 `netip.Addr.Unmap()` 将 IPv4-mapped IPv6 自动规范化为标准 IPv4。
 - **验证结果**：已编写跨平台单元测试 `TestDecodeEvent_IPv6AndMappedIPv4` 覆盖解码逻辑；内核钩子待 Ubuntu 24.04 VM 实机验证。
+
+---
+
+### [PIT-003] 前置设计规避：Verifier 非关系型区间追踪导致 `iovec` 变长拷贝越界误报
+- **环境**：Phase 2 设计与编码阶段（Linux 6.8+ / Clang 18+）
+- **潜在报错**：`R2 min value is negative` 或 `invalid access to map value, value_size=1128 off=1127 size=1024`
+- **根因分析**：eBPF Verifier 不保留 `dst_off` 与 `remaining = MAX_PAYLOAD_SIZE - dst_off` 之间的算术关系约束；调用 `bpf_probe_read_user(evt->payload + dst_off, chunk, ...)` 或 `bpf_ringbuf_output(..., total_size, 0)` 时容易被拒绝。
+- **修复方式**：
+  1. 在 `struct scratch_buf_t` 尾部增加 `verifier_pad[MAX_PAYLOAD_SIZE]` 保护区，并将 `dst_off = copied & (MAX_PAYLOAD_SIZE - 1)`；
+  2. 对 `to_copy` / `chunk` / `total_size` 使用 `barrier_var()` 阻断 Clang 激进重优化，并做无符号双边边界裁剪。
+- **验证结果**：待 Ubuntu 24.04 VM 执行 `make build` 与 `sudo ./bin/probe` 验证。
+
+---
+
+### [PIT-004] 前置设计规避：非阻塞 socket `write()`/`sendto()` 触发 `-EAGAIN` 造成重复 TX
+- **环境**：Phase 2 设计与编码阶段（Nginx / Go netpoller 高并发场景）
+- **潜在问题**：若在 `sys_enter_write` 直接拷贝并上报出向数据，非阻塞 socket 缓冲区满时返回 `-EAGAIN` 后业务会重试同一载荷，导致用户态重复计数与 FIFO 错位。
+- **根因分析**：`sys_enter_*` 无法预知内核实际接收字节数，只有 `sys_exit_*` 的 `ctx->ret` 才是真实成功写入长度。
+- **修复方式**：`sys_enter_*` 仅经 `conn_info_map` O(1) 过滤后暂存参数到 `active_rw_args_map`；统一在 `sys_exit_*` 仅当 `ctx->ret > 0` 时按实际字节数上报并立即删除临时表项。
+- **验证结果**：待 Ubuntu 24.04 VM 实机联调验证。

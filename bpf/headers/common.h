@@ -15,6 +15,7 @@
 #endif
 
 #define MAX_PAYLOAD_SIZE        1024
+#define MAX_IOVEC_COUNT         4
 #define TASK_COMM_LEN           16
 #define PROBE_EVENT_HEADER_SIZE 104
 
@@ -69,6 +70,14 @@ struct connect_args_t {
 	__u64 sock_ptr;
 };
 
+struct rw_args_t {
+	__s32 fd;
+	__u32 is_iov;   /* 0 = single buf, 1 = iovec array */
+	__u64 buf_ptr;  /* const void *buf or const struct iovec *iov */
+	__u32 iovcnt;
+	__u32 pad;
+};
+
 /*
  * Shared RingBuffer event ABI (little-endian, explicit padding, no implicit holes).
  * Kernel emits PROBE_EVENT_HEADER_SIZE + payload_len bytes.
@@ -88,6 +97,16 @@ struct probe_event_t {
 	struct sock_tuple_t tuple;       /*  60..99  4-tuple (40 bytes) */
 	__u8  pad[4];                    /* 100..103 Align header to 8 bytes */
 	__u8  payload[MAX_PAYLOAD_SIZE]; /* 104..1127 Truncated payload */
+};
+
+/*
+ * Per-CPU scratch buffer with trailing guard space so non-relational eBPF
+ * verifier range checks on payload[dst_off] + chunk (dst_off < MAX, chunk <= MAX)
+ * are always proven in-bounds.
+ */
+struct scratch_buf_t {
+	struct probe_event_t evt;
+	__u8 verifier_pad[MAX_PAYLOAD_SIZE];
 };
 
 struct probe_stats_t {
@@ -113,5 +132,7 @@ _Static_assert(__builtin_offsetof(struct probe_event_t, tuple) == 60, "tuple off
 _Static_assert(__builtin_offsetof(struct probe_event_t, payload) == PROBE_EVENT_HEADER_SIZE, "payload offset must be 104");
 _Static_assert(sizeof(struct probe_stats_t) == 40, "probe_stats_t must be 40 bytes");
 _Static_assert(sizeof(struct probe_config_t) == 24, "probe_config_t must be 24 bytes");
+_Static_assert(sizeof(struct rw_args_t) == 24, "rw_args_t must be 24 bytes");
+_Static_assert(sizeof(struct scratch_buf_t) == 1128 + MAX_PAYLOAD_SIZE, "scratch_buf_t size mismatch");
 
 #endif /* __MINI_PIXIE_COMMON_H__ */

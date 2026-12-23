@@ -1,0 +1,171 @@
+package stream
+
+import (
+	"github.com/mini-pixie/ebpf-observability-probe/internal/ebpf"
+	"github.com/mini-pixie/ebpf-observability-probe/internal/protocol"
+	"github.com/mini-pixie/ebpf-observability-probe/internal/protocol/http1"
+)
+
+const (
+	DefaultIdleTimeoutNs = uint64(60_000_000_000) // 60s
+	maxSniffAttempts     = 3
+)
+
+type ConnKey struct {
+	Tgid    uint32
+	FD      int32
+	ConnSeq uint64
+}
+
+type Stats struct {
+	ActiveConns     int
+	StreamOverflows uint64
+	UnknownConns    uint64
+	ParsedTxns      uint64
+}
+
+type connState struct {
+	tuple         ebpf.SockTuple
+	comm          string
+	cgroupID      uint64
+	lastTsNs      uint64
+	proto         protocol.Protocol
+	sniffAttempts int
+	lockedUnknown bool
+	parser        protocol.Parser
+}
+
+// Reassembler maintains per-connection L7 parser state keyed by (tgid, fd, conn_seq).
+type Reassembler struct {
+	conns map[ConnKey]*connState
+	stats Stats
+}
+
+func NewReassembler() *Reassembler {
+	return &Reassembler{
+		conns: make(map[ConnKey]*connState),
+	}
+}
+
+func (r *Reassembler) Stats() Stats {
+	s := r.stats
+	s.ActiveConns = len(r.conns)
+	return s
+}
+
+// Process handles a single eBPF event and returns any newly completed L7 transactions.
+func (r *Reassembler) Process(evt ebpf.Event) []protocol.Transaction {
+	key := ConnKey{
+		Tgid:    evt.Tgid,
+		FD:      evt.FD,
+		ConnSeq: evt.ConnSeq,
+	}
+
+	switch evt.EventType {
+	case ebpf.EventConnOpen:
+		r.conns[key] = &connState{
+			tuple:    evt.Tuple,
+			comm:     evt.Comm,
+			cgroupID: evt.CgroupID,
+			lastTsNs: evt.TsNs,
+		}
+		return nil
+
+	case ebpf.EventConnClose:
+		delete(r.conns, key)
+		return nil
+
+	case ebpf.EventDataTX, ebpf.EventDataRX, ebpf.EventTLSTX, ebpf.EventTLSRX:
+		if len(evt.Payload) == 0 {
+			return nil
+		}
+		st := r.getOrCreate(key, evt)
+		st.lastTsNs = evt.TsNs
+		if st.lockedUnknown {
+			return nil
+		}
+
+		if st.proto == protocol.ProtoUnknown {
+			st.sniffAttempts++
+			detected := protocol.Sniff(evt.Payload)
+			switch detected {
+			case protocol.ProtoHTTP1:
+				st.proto = detected
+				st.parser = http1.NewParser()
+			default:
+				// Redis / MySQL parsers will be wired in Phase 3.
+				if st.sniffAttempts >= maxSniffAttempts {
+					st.lockedUnknown = true
+					r.stats.UnknownConns++
+				}
+				return nil
+			}
+		}
+
+		if st.parser == nil {
+			return nil
+		}
+
+		dir := protocol.DirRX
+		if evt.EventType == ebpf.EventDataTX || evt.EventType == ebpf.EventTLSTX {
+			dir = protocol.DirTX
+		}
+
+		var prevOverflows uint64
+		hp, isHTTP := st.parser.(*http1.Parser)
+		if isHTTP {
+			prevOverflows = hp.Overflows
+		}
+
+		txns, err := st.parser.Feed(dir, st.tuple.Role, evt.Payload, evt.TsNs)
+		if isHTTP && hp.Overflows > prevOverflows {
+			r.stats.StreamOverflows += hp.Overflows - prevOverflows
+		}
+		if err != nil || len(txns) == 0 {
+			return nil
+		}
+
+		for i := range txns {
+			txns[i].Comm = st.comm
+			txns[i].Tgid = key.Tgid
+			txns[i].CgroupID = st.cgroupID
+			txns[i].ConnSeq = key.ConnSeq
+			txns[i].Tuple = st.tuple
+			txns[i].IsTLS = evt.IsTLS
+		}
+		r.stats.ParsedTxns += uint64(len(txns))
+		return txns
+
+	default:
+		return nil
+	}
+}
+
+// GC evicts connections idle longer than idleTimeoutNs and returns the evicted count.
+func (r *Reassembler) GC(nowNs uint64, idleTimeoutNs uint64) int {
+	if idleTimeoutNs == 0 {
+		idleTimeoutNs = DefaultIdleTimeoutNs
+	}
+	evicted := 0
+	for k, st := range r.conns {
+		if nowNs >= st.lastTsNs && nowNs-st.lastTsNs >= idleTimeoutNs {
+			delete(r.conns, k)
+			evicted++
+		}
+	}
+	return evicted
+}
+
+func (r *Reassembler) getOrCreate(key ConnKey, evt ebpf.Event) *connState {
+	if st, ok := r.conns[key]; ok {
+		return st
+	}
+	st := &connState{
+		tuple:    evt.Tuple,
+		comm:     evt.Comm,
+		cgroupID: evt.CgroupID,
+		lastTsNs: evt.TsNs,
+	}
+	r.conns[key] = st
+	return st
+}
