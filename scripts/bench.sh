@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/bench-stats.sh"
 
 TARGET_URL="${TARGET_URL:-http://127.0.0.1:8080/fast}"
 BIN="${BIN:-./bin/probe}"
@@ -9,12 +10,14 @@ THREADS=4
 CONNS=50
 DURATION=30
 ROUNDS=3
+WARMUP=10
 
 if [[ "${1:-}" == "--quick" ]]; then
   THREADS=2
   CONNS=20
   DURATION=10
   ROUNDS=1
+  WARMUP=5
   echo "==> Quick low-resource benchmark mode (-t${THREADS} -c${CONNS} -d${DURATION}s, ${ROUNDS} round)"
 else
   echo "==> Full L3 benchmark mode (-t${THREADS} -c${CONNS} -d${DURATION}s, ${ROUNDS} rounds)"
@@ -22,37 +25,6 @@ fi
 
 command -v wrk >/dev/null 2>&1 || { echo "ERROR: wrk not installed"; exit 1; }
 test -x "${BIN}" || { echo "ERROR: ${BIN} not built (run make build)"; exit 1; }
-
-extract_qps() { awk '/Requests\/sec:/ {print $2}'; }
-extract_p99() { awk '/99%/ {print $2}'; }
-
-median() {
-  printf '%s\n' "$@" | sort -n | awk '{a[NR]=$1} END {if (NR%2==1) print a[(NR+1)/2]; else print (a[NR/2]+a[NR/2+1])/2}'
-}
-
-run_wrk_batch() {
-  local label="$1"
-  local -a qps_arr=()
-  local -a p99_arr=()
-
-  echo "==> Warmup (5s) for ${label}..."
-  wrk -t2 -c10 -d5s "${TARGET_URL}" >/dev/null
-
-  for ((r=1; r<=ROUNDS; r++)); do
-    echo "==> ${label} round ${r}/${ROUNDS}..."
-    local out
-    out="$(wrk -t"${THREADS}" -c"${CONNS}" -d"${DURATION}s" --latency "${TARGET_URL}")"
-    local q p
-    q="$(echo "${out}" | extract_qps)"
-    p="$(echo "${out}" | extract_p99)"
-    echo "    QPS=${q}  p99=${p}"
-    qps_arr+=("${q}")
-    p99_arr+=("${p}")
-  done
-
-  BENCH_QPS="$(median "${qps_arr[@]}")"
-  BENCH_P99="${p99_arr[$((ROUNDS/2))]}"
-}
 
 read_cpu_ticks() {
   local pid="$1"
@@ -65,34 +37,54 @@ QPS_A="${BENCH_QPS}"
 P99_A="${BENCH_P99}"
 
 echo "==> Starting probe in headless mode..."
-sudo "${BIN}" --headless --metrics-addr :9090 >/tmp/mini-pixie-bench.log 2>&1 &
+sudo -v
+BENCH_DIR="$(mktemp -d)"
+sudo -n "${BIN}" --headless --metrics-addr :9090 >"$BENCH_DIR/probe.log" 2>&1 &
 WRAP_PID=$!
-sleep 2
-PROBE_PID="$(pgrep -n -f "${BIN}" || echo "${WRAP_PID}")"
 
 cleanup() {
-  sudo kill -TERM "${PROBE_PID}" 2>/dev/null || true
+  # sudo forwards TERM to its command.
+  if [[ -d "/proc/$WRAP_PID" ]]; then
+    kill -TERM "$WRAP_PID" 2>/dev/null || sudo -n kill -TERM "$WRAP_PID" 2>/dev/null || true
+  fi
   wait "${WRAP_PID}" 2>/dev/null || true
+  rm -f -- "$BENCH_DIR/wrk.out" "$BENCH_DIR/probe.log"
+  rmdir -- "$BENCH_DIR"
 }
 trap cleanup EXIT
+PROBE_PID=""
+for ((attempt=0; attempt<100; attempt++)); do
+  [[ -d "/proc/$WRAP_PID" ]] || break
+  if [[ -f "$BENCH_DIR/probe.log" ]]; then
+    PROBE_PID="$(read_probe_pid "$BENCH_DIR/probe.log")"
+    [[ -z "$PROBE_PID" ]] || break
+  fi
+  sleep 0.1
+done
+if ! [[ "$PROBE_PID" =~ ^[0-9]+$ ]] || ! test -d "/proc/$WRAP_PID" || ! test -r "/proc/$PROBE_PID/status"; then
+  echo "ERROR: no running probe reported its PID; check startup logs and rebuild with make build" >&2
+  head -n 8 "$BENCH_DIR/probe.log" >&2
+  exit 1
+fi
 
 CPU_TICKS_START="$(read_cpu_ticks "${PROBE_PID}" 2>/dev/null || echo 0)"
 CLK_TCK="$(getconf CLK_TCK)"
 NCPU="$(nproc)"
-RSS_KB="$(awk '/VmRSS:/ {print $2}' "/proc/${PROBE_PID}/status" 2>/dev/null || echo 0)"
 
 echo "==> Group B: Probe ON (PID=${PROBE_PID})"
-run_wrk_batch "Probe ON"
+run_wrk_batch "Probe ON" "$PROBE_PID"
+RSS_KB="$BENCH_RSS_KB"
 QPS_B="${BENCH_QPS}"
 P99_B="${BENCH_P99}"
 
 CPU_TICKS_END="$(read_cpu_ticks "${PROBE_PID}" 2>/dev/null || echo "${CPU_TICKS_START}")"
-TOTAL_SECS=$((ROUNDS * DURATION + 5))
+TOTAL_SECS=$((ROUNDS * DURATION + WARMUP))
 CPU_SINGLE_PCT="$(awk -v d="$((CPU_TICKS_END - CPU_TICKS_START))" -v hz="${CLK_TCK}" -v s="${TOTAL_SECS}" 'BEGIN {printf "%.2f", (d/hz/s)*100}')"
 CPU_HOST_PCT="$(awk -v sp="${CPU_SINGLE_PCT}" -v n="${NCPU}" 'BEGIN {printf "%.2f", sp/n}')"
-RSS_MB="$(awk -v kb="${RSS_KB}" 'BEGIN {printf "%.1f", kb/1024}')"
+RSS_MIB="$(awk -v kb="${RSS_KB}" 'BEGIN {printf "%.1f", kb/1024}')"
 DROPS="$(curl -sf "${METRICS_URL}" | awk '/^ebpf_probe_ringbuf_dropped_total / {print $2}' || echo "N/A")"
 QPS_LOSS="$(awk -v a="${QPS_A}" -v b="${QPS_B}" 'BEGIN {if (a>0) printf "%.2f", ((a-b)/a)*100; else print "N/A"}')"
+P99_DELTA="$(awk -v a="$P99_A" -v b="$P99_B" 'BEGIN {printf "%+.6f", b-a}')"
 
 cat <<EOF
 
@@ -105,8 +97,8 @@ cat <<EOF
 | Metric | Baseline (OFF) | Probe ON | Delta / Value | MVP Target |
 | :--- | :---: | :---: | :---: | :---: |
 | QPS | ${QPS_A} | ${QPS_B} | loss ${QPS_LOSS}% | < 2.0% |
-| p99 Latency | ${P99_A} | ${P99_B} | compare manually | < +0.2ms |
+| p99 Latency | ${P99_A} ms | ${P99_B} ms | ${P99_DELTA} ms | < +0.2ms |
 | Probe CPU (host-normalized) | - | ${CPU_HOST_PCT}% | single-core ${CPU_SINGLE_PCT}% | < 2.0% |
-| Probe RSS | - | ${RSS_MB} MB | - | < 128 MB |
+| Probe RSS (mid-round median) | - | ${RSS_MIB} MiB | - | < 128 MiB |
 | RingBuffer Drops | - | ${DROPS} | - | == 0 |
 EOF

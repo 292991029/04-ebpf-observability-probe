@@ -55,18 +55,18 @@ else
   fail "libbpf headers not found (install: sudo apt install -y libbpf-dev)"
 fi
 
-# 7. Go toolchain >= 1.21
+# 7. Keep in sync with go.mod and cilium/ebpf.
 if command -v go >/dev/null 2>&1; then
   GOVER="$(go version | awk '{print $3}' | sed 's/^go//')"
   GMAJOR="$(echo "$GOVER" | cut -d. -f1)"
   GMINOR="$(echo "$GOVER" | cut -d. -f2)"
-  if (( GMAJOR > 1 || (GMAJOR == 1 && GMINOR >= 21) )); then
-    ok "Go version: ${GOVER} (>= 1.21; recommended >= 1.24)"
+  if (( GMAJOR > 1 || (GMAJOR == 1 && GMINOR >= 25) )); then
+    ok "Go version: ${GOVER} (>= 1.25)"
   else
-    fail "Go version: ${GOVER} (cilium/ebpf v0.22.0 requires >= 1.21)"
+    fail "Go version: ${GOVER} (cilium/ebpf v0.22.0 requires >= 1.25)"
   fi
 else
-  fail "go not found (install Go >= 1.24)"
+  fail "go not found (install Go >= 1.25)"
 fi
 
 # 8. Privilege / capability check

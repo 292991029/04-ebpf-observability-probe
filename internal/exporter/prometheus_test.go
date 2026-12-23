@@ -1,11 +1,15 @@
 package exporter
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/mini-pixie/ebpf-observability-probe/internal/aggregator"
 	"github.com/mini-pixie/ebpf-observability-probe/internal/ebpf"
 	"github.com/mini-pixie/ebpf-observability-probe/internal/protocol"
 )
@@ -21,7 +25,7 @@ func TestExporter_ContractMetricsAndDeltas(t *testing.T) {
 		IsError:    true,
 		IsTLS:      true,
 		LatencyNs:  12_000_000,
-	}, "nginx")
+	}, aggregator.EndpointKey{Service: "nginx", Protocol: "HTTPS", Endpoint: "/users/:id"})
 
 	exp.RecordTransaction(protocol.Transaction{
 		Protocol:  protocol.ProtoMySQL,
@@ -29,7 +33,7 @@ func TestExporter_ContractMetricsAndDeltas(t *testing.T) {
 		Endpoint:  "SELECT * FROM orders WHERE id = ?",
 		IsSlow:    true,
 		LatencyNs: 80_000_000,
-	}, "mysql")
+	}, aggregator.EndpointKey{Service: "mysql", Protocol: "MYSQL", Endpoint: "SELECT * FROM orders WHERE id = ?"})
 
 	exp.SyncKernelStats(ebpf.Stats{EventsEmitted: 100, RingbufDrops: 2, TLSSuppressed: 5}, 12, 1)
 	exp.SyncKernelStats(ebpf.Stats{EventsEmitted: 150, RingbufDrops: 2, TLSSuppressed: 9}, 10, 3)
@@ -52,5 +56,53 @@ func TestExporter_ContractMetricsAndDeltas(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("missing metric line %q in:\n%s", want, body)
 		}
+	}
+}
+
+func TestEndpointLimitAlsoBoundsExportedSeries(t *testing.T) {
+	exp := New()
+	agg := aggregator.New(aggregator.WithMaxEndpoints(2))
+	now := time.Unix(1000, 0)
+	for i := 0; i < 50; i++ {
+		tx := protocol.Transaction{
+			Protocol: protocol.ProtoHTTP1, Endpoint: fmt.Sprintf("/item/%d", i),
+			IsTLS: i%2 == 0, IsSlow: true, StatusCode: 200,
+		}
+		key := agg.Record(tx, "client", fmt.Sprintf("dst-%d", i), now)
+		exp.RecordTransaction(tx, key)
+	}
+	if got := agg.CardinalityOverflows(); got != 48 {
+		t.Fatalf("collapsed %d transactions, want 48", got)
+	}
+	families, err := exp.registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	for _, family := range families {
+		switch family.GetName() {
+		case "ebpf_probe_requests_total", "ebpf_probe_request_duration_seconds", "ebpf_probe_slow_queries_total":
+			if n := len(family.Metric); n != 3 {
+				t.Errorf("%s: got %d label sets, want 2 detailed and 1 overflow", family.GetName(), n)
+			}
+			checked++
+		}
+	}
+	if checked != 3 {
+		t.Fatalf("missing metric families, found %d", checked)
+	}
+}
+
+func TestHealthFollowsReaderContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mux := New().routes(ctx)
+	for _, want := range []int{http.StatusOK, http.StatusServiceUnavailable} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		if rec.Code != want {
+			t.Fatalf("got %d, want %d", rec.Code, want)
+		}
+		cancel()
 	}
 }

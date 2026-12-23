@@ -2,6 +2,8 @@
 bin/
 *.test
 coverage.out
+*.jsonl
+!examples/diagnosis/windows.jsonl
 
 # Generated eBPF headers and bpf2go outputs
 bpf/headers/vmlinux.h

@@ -110,7 +110,7 @@
 | 内存安全与跨端共享结构 | 需严格维护 C struct ↔ Go struct ABI 对齐（`bpf2go` 自动生成辅助） | 纯 Rust 共享 crate，编译期保证内存安全 |
 
 - **依赖基线（截至 2026-12）**：
-  - `github.com/cilium/ebpf`：**`v0.22.0`**（最低要求 Go 1.21+，工程规范推荐使用受上游维护的 Go **1.24+**）。
+  - `github.com/cilium/ebpf`：**`v0.22.0`**（模块要求 Go **1.25.0** 或更新版本）。
   - `bpf2go` 随 `cilium/ebpf/cmd/bpf2go` 管理，用于 `go generate` 编译 `.bpf.c` 并自动生成嵌入字节码的 Go 加载器代码。
 
 ### ADR-002：内核 → 用户态数据传输通道
@@ -134,7 +134,7 @@
 - **理由**：HTTP/2 引入二进制帧多路复用、流控及 HPACK 动态压缩表，状态机与探针启动后抓不到连接头表的同步问题复杂度远超 HTTP/1.1，纳入首版会严重挤占内核稳定性与压测调优时间。
 
 ### 来源（截至 2026-12）
-- [Primary] `github.com/cilium/ebpf` 发布记录（`v0.22.0`、`go.mod` Go 1.21+ 要求、`cmd/bpf2go`、`ringbuf` 包）（截至 2026-12）。
+- [Primary] [cilium/ebpf v0.22.0 的 go.mod](https://github.com/cilium/ebpf/blob/v0.22.0/go.mod) 声明 Go 1.25.0。
 - [Primary] `charm.land/bubbletea/v2` 与 `github.com/charmbracelet/bubbletea` v2 迁移说明（截至 2026-12）。
 - [Primary] `github.com/HdrHistogram/hdrhistogram-go` 官方仓库说明（截至 2026-12）。
 

@@ -2,7 +2,7 @@ BINARY := bin/probe
 VMLINUX_H := bpf/headers/vmlinux.h
 BPF_BTF := /sys/kernel/btf/vmlinux
 
-.PHONY: check-env tidy vmlinux generate build test test-race lint clean run demo-up demo-down smoke bench bench-quick
+.PHONY: check-env tidy vmlinux generate build test test-race test-bench linux-check lint clean run demo-up demo-down smoke bench bench-quick
 
 check-env:
 	@chmod +x scripts/check-env.sh
@@ -11,26 +11,48 @@ check-env:
 tidy:
 	go mod tidy
 
-vmlinux:
+vmlinux: $(VMLINUX_H)
+
+$(VMLINUX_H):
 	@test -f $(BPF_BTF) || (echo "ERROR: $(BPF_BTF) not found (kernel BTF required)" && exit 1)
 	@command -v bpftool >/dev/null 2>&1 || (echo "ERROR: bpftool not found" && exit 1)
 	@mkdir -p bpf/headers
-	bpftool btf dump file $(BPF_BTF) format c > $(VMLINUX_H)
+	@set -e; tmp=$$(mktemp "$(VMLINUX_H).XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
+		bpftool btf dump file $(BPF_BTF) format c > "$$tmp"; \
+		mv "$$tmp" "$(VMLINUX_H)"
 	@echo "Generated $(VMLINUX_H)"
 
-generate:
-	@test -f $(VMLINUX_H) || $(MAKE) vmlinux
+generate: $(VMLINUX_H)
 	go generate ./internal/ebpf/...
 
 build: generate
 	@mkdir -p bin
 	go build -o $(BINARY) ./cmd/probe
 
+# Linux's loader references generated types even during go test and go vet.
+# Other platforms can run the Go tests without kernel headers or bpf2go.
+ifeq ($(shell go env GOOS),linux)
+test test-race lint: generate
+endif
+
 test:
 	go test -v ./...
 
 test-race:
 	go test -race -v ./...
+
+test-bench:
+	bash scripts/bench_test.sh
+
+# Explicit opt-in only, for an isolated Linux VM with BPF privileges.
+linux-check: build
+	go test -c -o bin/probe.test ./cmd/probe
+	sh scripts/linux-check.sh
+
+.PHONY: linux-soak
+linux-soak: build
+	go test -c -o bin/probe.test ./cmd/probe
+	sh scripts/linux-soak.sh
 
 lint:
 	go vet ./...

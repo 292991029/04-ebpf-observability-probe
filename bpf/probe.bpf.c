@@ -250,7 +250,7 @@ static __always_inline void emit_data_event(
 	__builtin_memset(evt->pad, 0, sizeof(evt->pad));
 
 	__u32 cap = read_max_payload();
-	__u32 to_copy = (__u32)actual_len;
+	__u64 to_copy = actual_len;
 	if (actual_len > cap) {
 		stat_inc_truncated();
 		to_copy = cap;
@@ -260,8 +260,13 @@ static __always_inline void emit_data_event(
 
 	__u32 copied = 0;
 	if (!args->is_iov) {
+		/* Keep the upper bound on the helper's actual length register.
+		 * A combined 0 < n <= MAX can compile to a check on n - 1. */
 		barrier_var(to_copy);
-		if (to_copy > 0 && to_copy <= MAX_PAYLOAD_SIZE && args->buf_ptr != 0) {
+		if (to_copy > MAX_PAYLOAD_SIZE)
+			return;
+		barrier_var(to_copy);
+		if (to_copy > 0 && args->buf_ptr != 0) {
 			if (bpf_probe_read_user(evt->payload, to_copy, (const void *)args->buf_ptr) == 0)
 				copied = to_copy;
 		}
@@ -280,13 +285,16 @@ static __always_inline void emit_data_event(
 					continue;
 
 				__u32 remaining = to_copy - copied;
-				__u32 chunk = remaining;
+				__u64 chunk = remaining;
 				if (iov.iov_len < (__u64)remaining)
 					chunk = (__u32)iov.iov_len;
 
 				__u32 dst_off = copied & (MAX_PAYLOAD_SIZE - 1);
 				barrier_var(chunk);
-				if (chunk == 0 || chunk > MAX_PAYLOAD_SIZE)
+				if (chunk > MAX_PAYLOAD_SIZE)
+					break;
+				barrier_var(chunk);
+				if (chunk == 0)
 					break;
 
 				if (bpf_probe_read_user(evt->payload + dst_off, chunk, iov.iov_base) < 0)
@@ -301,7 +309,7 @@ static __always_inline void emit_data_event(
 		copied = MAX_PAYLOAD_SIZE;
 	evt->payload_len = (__u16)copied;
 
-	__u32 total_size = PROBE_EVENT_HEADER_SIZE + copied;
+	__u64 total_size = PROBE_EVENT_HEADER_SIZE + (__u64)copied;
 	barrier_var(total_size);
 	if (total_size < PROBE_EVENT_HEADER_SIZE)
 		total_size = PROBE_EVENT_HEADER_SIZE;
@@ -350,7 +358,7 @@ static __always_inline void emit_tls_event(
 	__builtin_memset(evt->pad, 0, sizeof(evt->pad));
 
 	__u32 cap = read_max_payload();
-	__u32 to_copy = (__u32)actual_len;
+	__u64 to_copy = actual_len;
 	if (actual_len > cap) {
 		stat_inc_truncated();
 		to_copy = cap;
@@ -360,7 +368,10 @@ static __always_inline void emit_tls_event(
 
 	__u32 copied = 0;
 	barrier_var(to_copy);
-	if (to_copy > 0 && to_copy <= MAX_PAYLOAD_SIZE) {
+	if (to_copy > MAX_PAYLOAD_SIZE)
+		return;
+	barrier_var(to_copy);
+	if (to_copy > 0) {
 		if (bpf_probe_read_user(evt->payload, to_copy, (const void *)buf_ptr) == 0)
 			copied = to_copy;
 	}
@@ -369,7 +380,7 @@ static __always_inline void emit_tls_event(
 		return;
 
 	evt->payload_len = (__u16)copied;
-	__u32 total_size = PROBE_EVENT_HEADER_SIZE + copied;
+	__u64 total_size = PROBE_EVENT_HEADER_SIZE + (__u64)copied;
 	barrier_var(total_size);
 	if (total_size < PROBE_EVENT_HEADER_SIZE)
 		total_size = PROBE_EVENT_HEADER_SIZE;

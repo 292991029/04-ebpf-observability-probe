@@ -83,7 +83,7 @@ flowchart LR
 #define MAX_PAYLOAD_SIZE 1024
 #define TASK_COMM_LEN    16
 
-enum event_type_t {
+enum mini_pixie_event_type {
     EVENT_CONN_OPEN  = 1,
     EVENT_CONN_CLOSE = 2,
     EVENT_DATA_TX    = 3, // 明文出向数据 (write/sendto/writev)
@@ -134,7 +134,7 @@ struct probe_event_t {
     __s32 fd;                        // 32..35 Socket FD (-1 表示尚未完成关联)
     __u32 orig_len;                  // 36..39 原始读写字节数
     __u16 payload_len;               // 40..41 实际拷贝的载荷字节数 (0..MAX_PAYLOAD_SIZE)
-    __u8  event_type;                // 42     enum event_type_t
+    __u8  event_type;                // 42     enum mini_pixie_event_type
     __u8  is_tls;                    // 43     0=plain, 1=OpenSSL TLS
     __u8  comm[TASK_COMM_LEN];       // 44..59 进程短名
     struct sock_tuple_t tuple;       // 60..99 四元组 (40B)
@@ -202,7 +202,7 @@ struct probe_event_t {
 - **双视图策略**：
   - **TUI 实时窗口**：维护 10 秒/60 秒滚动桶，反映当前压测瞬间的 `p50/p95/p99` 抖动。
   - **Prometheus 累计指标**：导出累计计数与分位/固定 Bucket 直方图。
-- **基数硬上限**：按 `(protocol, service, route_or_cmd)` 限制最多跟踪 `2048` 个活跃 Key，超出后折叠为 `__overflow__` 并递增自监控计数。
+- 每个进程最多单独跟踪 `2048` 组 `(protocol, service, route_or_cmd)` 标签。其余请求共用一个额外的 `__overflow__` 组，每次折叠都会递增计数。聚合器和 Prometheus 共用标签，状态码分组和直方图桶仍会产生多条时间序列。拓扑独立保留最多 `1024` 条明细边和一条汇总边。
 
 ### 6.2 服务发现与拓扑有向边
 - 通过 `cgroup_id → container_id → container_name`（优先 Docker 名称，回退 `comm` 进程名）解析服务标识。

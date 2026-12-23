@@ -19,7 +19,7 @@
 #define TASK_COMM_LEN           16
 #define PROBE_EVENT_HEADER_SIZE 104
 
-enum event_type_t {
+enum mini_pixie_event_type {
 	EVENT_CONN_OPEN  = 1,
 	EVENT_CONN_CLOSE = 2,
 	EVENT_DATA_TX    = 3,
@@ -108,7 +108,7 @@ struct probe_event_t {
 	__s32 fd;                        /*  32..35  Socket FD (-1 if unknown) */
 	__u32 orig_len;                  /*  36..39  Original syscall byte count */
 	__u16 payload_len;               /*  40..41  Copied payload bytes (0..1024) */
-	__u8  event_type;                /*  42      enum event_type_t */
+	__u8  event_type;                /*  42      enum mini_pixie_event_type */
 	__u8  is_tls;                    /*  43      0=plain, 1=OpenSSL TLS */
 	__u8  comm[TASK_COMM_LEN];       /*  44..59  Process short name */
 	struct sock_tuple_t tuple;       /*  60..99  4-tuple (40 bytes) */

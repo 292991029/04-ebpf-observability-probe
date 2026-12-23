@@ -10,6 +10,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/mini-pixie/ebpf-observability-probe/internal/aggregator"
 	"github.com/mini-pixie/ebpf-observability-probe/internal/ebpf"
 	"github.com/mini-pixie/ebpf-observability-probe/internal/protocol"
 )
@@ -100,27 +101,11 @@ func statusClass(tx protocol.Transaction) string {
 	return "ok"
 }
 
-func protoName(tx protocol.Transaction) string {
-	if tx.Protocol == protocol.ProtoHTTP1 && tx.IsTLS {
-		return "HTTPS"
-	}
-	return tx.Protocol.String()
-}
-
-func (e *Exporter) RecordTransaction(tx protocol.Transaction, service string) {
-	if service == "" {
-		service = "unknown"
-	}
-	proto := protoName(tx)
-	endpoint := tx.Endpoint
-	if endpoint == "" {
-		endpoint = tx.Method
-	}
-
-	e.requestsTotal.WithLabelValues(service, proto, endpoint, statusClass(tx)).Inc()
-	e.requestDuration.WithLabelValues(service, proto, endpoint).Observe(float64(tx.LatencyNs) / 1e9)
+func (e *Exporter) RecordTransaction(tx protocol.Transaction, key aggregator.EndpointKey) {
+	e.requestsTotal.WithLabelValues(key.Service, key.Protocol, key.Endpoint, statusClass(tx)).Inc()
+	e.requestDuration.WithLabelValues(key.Service, key.Protocol, key.Endpoint).Observe(float64(tx.LatencyNs) / 1e9)
 	if tx.IsSlow {
-		e.slowQueriesTotal.WithLabelValues(service, proto).Inc()
+		e.slowQueriesTotal.WithLabelValues(key.Service, key.Protocol).Inc()
 	}
 }
 
@@ -159,16 +144,23 @@ func (e *Exporter) Handler() http.Handler {
 	return promhttp.HandlerFor(e.registry, promhttp.HandlerOpts{})
 }
 
-func (e *Exporter) ListenAndServe(ctx context.Context, addr string) error {
+func (e *Exporter) routes(ctx context.Context) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", e.Handler())
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		if ctx.Err() != nil {
+			http.Error(w, "stopping", http.StatusServiceUnavailable)
+			return
+		}
 		_, _ = w.Write([]byte("ok\n"))
 	})
+	return mux
+}
 
+func (e *Exporter) ListenAndServe(ctx context.Context, addr string) error {
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           e.routes(ctx),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

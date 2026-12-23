@@ -68,7 +68,7 @@
 | 内核 BTF | 必须存在 | `/sys/kernel/btf/vmlinux` | `ls -lh /sys/kernel/btf/vmlinux` |
 | Clang / LLVM | `>= 15` | `>= 18`（24.04 默认源） | `clang --version` |
 | `libbpf-dev` / `bpftool` | 系统匹配内核 | `linux-tools-$(uname -r)` | `bpftool version` |
-| Go | `>= 1.21`（`cilium/ebpf v0.22.0` 要求） | `>= 1.24` | `go version` |
+| Go | `>= 1.25.0`（`cilium/ebpf v0.22.0` 要求） | `>= 1.25.0` | `go version` |
 | Docker Engine + Compose | Compose v2 | `docker.io` + `docker-compose-v2` | `docker compose version` |
 | `wrk` | 任意可用版 | `apt install wrk` | `wrk --version` |
 
@@ -77,11 +77,12 @@
 | 目标 | 职责 |
 | :--- | :--- |
 | `make check-env` | 运行 `scripts/check-env.sh`，确认 BTF、Clang、bpftool 与 Go 版本就绪 |
-| `make vmlinux` | 执行 `bpftool btf dump file /sys/kernel/btf/vmlinux format c > bpf/headers/vmlinux.h` |
+| `make vmlinux` | 在缺少内核头时用 bpftool 生成，成功后才替换目标。换内核时用 `make -B vmlinux` 刷新 |
 | `make generate` | 调用 `go generate ./internal/ebpf/...` 触发 `bpf2go` 生成字节码与 Go 绑定（带 `-target amd64`，自动注入 `__TARGET_ARCH_x86`） |
 | `make build` | 编译输出 `bin/probe`（依赖 `generate`） |
 | `make test` | 运行全部跨平台单元测试（`go test ./...`） |
-| `make test-race` | 开启竞态检测（`go test -race ./...`），合并前必过 |
+| `make test-race` | Linux 下先生成绑定，再开启竞态检测（`go test -race ./...`），合并前必过 |
+| `make test-bench` | 用固定的 wrk 样本检查单位换算、中位数和负载期常驻内存采样 |
 | `make lint` | 运行 `go vet ./...` 与 `golangci-lint run` |
 | `make demo-up` / `demo-down` | 一键拉起 / 销毁 `demo/docker-compose.yml` 靶场 |
 | `make bench` | 运行 `scripts/bench.sh`，输出基线 vs 开启探针对比报告 |
@@ -158,7 +159,7 @@
 | **业务 QPS 损耗** | `(QPS_A - QPS_B) / QPS_A` | **`< 2.0%`** |
 | **业务 p99 延迟增量** | `p99_B - p99_A` | **`< 0.2 ms`** |
 | **探针自身 CPU 占用** | `pidstat` 采集 30s 均值（**按整机总核归一化口径**，报告中同时注明单核占比） | **`< 2.0%`** |
-| **探针常驻内存 (RSS)** | 压测稳定期 `VmRSS` | **`< 128 MB`** |
+| **探针常驻内存 (RSS)** | 每轮压测中点取 `VmRSS`，统一换算为十进制 MB，三轮取中位数 | **`< 128 MB`** |
 | **内核丢事件数** | `ebpf_probe_ringbuf_dropped_total` 增量 | **`== 0`** |
 
 - **压测报告必备表头**：记录内核版本、VM vCPU/内存规格、Go 版本、RingBuffer 大小、A/B 三轮原始数据与中位数。
