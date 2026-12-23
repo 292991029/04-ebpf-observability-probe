@@ -1,0 +1,35 @@
+Linux (none) 6.8.0-139-generic #139-Ubuntu SMP PREEMPT_DYNAMIC Sat Aug  1 03:52:05 UTC 2026 x86_64 GNU/Linux
+-r--r--r--    1 root     root       6101404 Dec 23 10:16 /sys/kernel/btf/vmlinux
+=== RUN   TestProbeSoak
+=== RUN   TestProbeSoak/1s
+    lifecycle_linux_test.go:198: window=1s initial_kib=52208
+    soak_linux_test.go:67: window=1s phase=warm sec=3.01 requests=181 rss_samples=7 median_kib=52444 peak_kib=52456 end_kib=52456
+    soak_linux_test.go:67: window=1s phase=fill sec=7.77 requests=2048 rss_samples=17 median_kib=41824 peak_kib=52528 end_kib=41980
+    soak_linux_test.go:67: window=1s phase=overflow sec=10.77 requests=4096 rss_samples=23 median_kib=45408 peak_kib=46112 end_kib=46112
+    soak_linux_test.go:67: window=1s phase=steady sec=60.02 requests=3787 rss_samples=119 median_kib=46828 peak_kib=47252 end_kib=47252
+    soak_linux_test.go:67: window=1s phase=idle sec=4.06 requests=0 rss_samples=9 median_kib=47264 peak_kib=47264 end_kib=47264
+    soak_linux_test.go:67: window=1s phase=recovery sec=3.02 requests=183 rss_samples=7 median_kib=47344 peak_kib=47344 end_kib=47344
+    lifecycle_linux_test.go:200: window=1s sent=10295 parsed=10295 gap_pct=0.00000 jsonl=10295 folded=2048 windows=92 gaps=0 idle=true recovered=true
+    lifecycle_linux_test.go:149: time=2026-12-23T10:16:29.470Z level=INFO msg="mini-pixie eBPF tracer started (headless mode; Ctrl+C to stop)" probe_pid=105 mode=l7 metrics_addr=127.0.0.1:33543 filter_pid=104 filter_cgroup_id=0 slow_sql=50ms tls_libs=[]
+        time=2026-12-23T10:18:03.257Z level=INFO msg="final probe stats" mode=l7 events_emitted=21592 ringbuf_drops=0 map_full_drops=0 truncated_events=0 tls_suppressed=0 parsed_txns=10295 stream_overflows=0 unknown_conns=0 cardinality_overflows=2048
+
+=== RUN   TestProbeSoak/10s
+    lifecycle_linux_test.go:198: window=10s initial_kib=54936
+    soak_linux_test.go:67: window=10s phase=warm sec=3.01 requests=176 rss_samples=7 median_kib=55448 peak_kib=55640 end_kib=55640
+    soak_linux_test.go:67: window=10s phase=fill sec=7.42 requests=2048 rss_samples=16 median_kib=61048 peak_kib=62060 end_kib=48376
+    soak_linux_test.go:67: window=10s phase=overflow sec=14.41 requests=4096 rss_samples=30 median_kib=48636 peak_kib=50048 end_kib=50048
+    soak_linux_test.go:67: window=10s phase=steady sec=60.01 requests=3506 rss_samples=119 median_kib=50048 peak_kib=51912 end_kib=50384
+    soak_linux_test.go:67: window=10s phase=idle sec=22.00 requests=0 rss_samples=45 median_kib=50396 peak_kib=50396 end_kib=50396
+    soak_linux_test.go:67: window=10s phase=recovery sec=3.00 requests=186 rss_samples=7 median_kib=50428 peak_kib=50484 end_kib=50484
+    lifecycle_linux_test.go:200: window=10s sent=10012 parsed=10012 gap_pct=0.00000 jsonl=10012 folded=2048 windows=13 gaps=0 idle=true recovered=true
+    lifecycle_linux_test.go:149: time=2026-12-23T10:18:05.960Z level=INFO msg="mini-pixie eBPF tracer started (headless mode; Ctrl+C to stop)" probe_pid=123 mode=l7 metrics_addr=127.0.0.1:36167 filter_pid=122 filter_cgroup_id=0 slow_sql=50ms tls_libs=[]
+        time=2026-12-23T10:20:18.944Z level=INFO msg="final probe stats" mode=l7 events_emitted=21096 ringbuf_drops=0 map_full_drops=0 truncated_events=0 tls_suppressed=0 parsed_txns=10012 stream_overflows=0 unknown_conns=0 cardinality_overflows=2048
+
+--- PASS: TestProbeSoak (231.95s)
+    --- PASS: TestProbeSoak/1s (96.53s)
+    --- PASS: TestProbeSoak/10s (135.42s)
+PASS
+BPF link list restored after soak test.
+GUEST_PASS
+GUEST_DONE 0
+[  237.477181] reboot: Restarting system

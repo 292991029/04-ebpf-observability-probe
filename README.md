@@ -2,14 +2,33 @@
 
 > 无需修改业务代码、无需引入语言 SDK、无需重启服务，基于 **C (`libbpf` CO-RE) + Go (`cilium/ebpf` + `bubbletea/v2` + Prometheus)** 实现跨语言零侵入 L4/L7 与 OpenSSL HTTPS 流量观测。
 
+## 端点增加后，内存和计数怎样变化
+
+打开[聚合器压力实验](examples/seriesbench/report.html)，可比较 32、2,048 和 4,096 个端点在 1、10、60 秒窗口下的表现。9 组实验共输入 16,276,608 个合成请求，27 次空闲后恢复都通过。详见[实验方法](docs/05-聚合器压力实验.md)。
+
+另外两组在隔离 Linux 内核里运行了实际探针。20,307 次回环请求与解析数、聚合快照逐组一致。查看[持续负载、内存对照与复测命令](docs/06-持续负载与内存.md)，区分 Go 堆占用、进程 RSS 和内核事件丢失。
+
+## 先看一次异常如何恢复
+
+直接打开[中文离线诊断报告](examples/diagnosis/report.html)，无需安装 Go 或加载探针。演示用合成的 20 个时间窗展示基线、异常、数据丢失与恢复。展开逐窗记录，可核对哪两次观测触发了结论。
+
+使用 Go 1.25 或更高版本，可在 Windows 或 Linux 上复跑同一份数据。
+
+```bash
+go run ./cmd/diagnose --input examples/diagnosis/windows.jsonl
+go run ./cmd/diagnose --demo-normal
+```
+
+在隔离 Linux 环境中，探针的 `--snapshot-out` 可把完整的聚合窗口写入新文件，默认关闭。[离线诊断说明](docs/04-offline-diagnosis.md)介绍阈值与输入格式。[Linux 验收记录](Linux验收.md)包含本地 HTTP 回环测试、内存样本和退出检查。
+
 ## 当前进度
 
 - [x] 技术预研究与架构/工程规范定稿
-- [x] **Phase 1 工程骨架与 L4 TCP 连接追踪实现**（待 Ubuntu 24.04 VM 实机编译与加载验证）
+- [x] **Phase 1 工程骨架与 L4 TCP 连接追踪实现**（Ubuntu 6.8 内核已验证编译、加载和退出）
   - 支持 IPv4 / IPv6（含 IPv4-mapped IPv6 `::ffff:x.x.x.x`）TCP 主动建联（`connect`）、被动接收（`accept`/`accept4`）与关闭（`close`/`tcp_close`）事件追踪
   - 采集四元组、`tgid`、`pid`、`fd`、`conn_seq`、`comm`、`cgroup_id`
   - 优雅退出与 `probe_stats`（`events_emitted` / `ringbuf_drops` / `map_full_drops`）汇总输出
-- [x] **Phase 2 Syscall 载荷采集 + 流重组 + HTTP/1.1 解析 + 低资源靶场**（待 Ubuntu 24.04 VM 实机验证）
+- [x] **Phase 2 Syscall 载荷采集 + 流重组 + HTTP/1.1 解析 + 低资源靶场**（已验证 100 次 HTTP 回环请求，Docker 多服务场景待测）
   - 内核态新增 12 个 `read/write/sendto/recvfrom/readv/writev` tracepoint（`enter` O(1) 过滤、`exit` 仅在 `ret > 0` 时上报）
   - 用户态新增协议 Sniffer（HTTP/1.1 → Redis RESP → MySQL Wire）、HTTP/1.1 流式解析器（Keep-Alive、Chunked、截断重同步、路径归一化 `:id`、Fuzzing）与连接流重组器（16 KB 上限、60s GC）
   - 低资源 `demo/docker-compose.yml` 靶场（总内存上限 `< 500 MiB`）与 `scripts/smoke-test.sh`
@@ -17,7 +36,7 @@
   - 内核态新增 8 个 OpenSSL uprobe/uretprobe（同时覆盖 `SSL_write/read` 与 OpenSSL 3.x `SSL_write_ex/read_ex`），采用 Syscall-Stack FD 关联并自动抑制密文重复上报
   - 用户态新增 Redis RESP2/RESP3 基础解析器（支持 Pipelining、Key 前缀脱敏防泄露 Value）与 MySQL Wire 解析器（支持 `COM_QUERY`、`COM_STMT_PREPARE/EXECUTE`、ResultSet、SQL 指纹归一化与慢查询阈值标记）
   - 新增 `internal/discovery` 自动扫描宿主机与容器内 `/proc/<pid>/root/.../libssl.so*`，按 `(dev, ino)` 去重挂载
-- [x] **Phase 4 `bubbletea/v2` 四视图 TUI + Prometheus `/metrics` + 聚合引擎 + L3 压测脚本**（待 Ubuntu 24.04 VM 实机验证）
+- [x] **Phase 4 `bubbletea/v2` 四视图 TUI + Prometheus `/metrics` + 聚合引擎 + L3 压测脚本**（已验证无界面模式和指标导出，交互 TUI 与完整压测待测）
   - 新增 `internal/discovery/service.go`（cgroup v2/v1 容器短 ID 解析与服务名缓存）
   - 新增 `internal/aggregator`（HDR Histogram `1us..60s` 滚动窗口、拓扑有向边、基数上限 `2048` 折叠 `__overflow__`、慢查询与 Redis 热点 Key 统计）
   - 新增 `internal/exporter`（独立 Prometheus Registry 暴露契约 7 项指标于 `:9090/metrics`）
@@ -27,9 +46,15 @@
 ## 文档索引
 
 - [IDEA.md](IDEA.md) — 原始构想
+- [修复与建议.md](修复与建议.md) — 构建、指标和压测修复记录与验证范围
 - [docs/01-pre-research-report.md](docs/01-pre-research-report.md) — 技术预研究报告与 ADR-001~004
 - [docs/02-system-architecture-spec.md](docs/02-system-architecture-spec.md) — 系统架构、共享 ABI 与协议规范
 - [docs/03-engineering-standards.md](docs/03-engineering-standards.md) — 目录结构、编码红线、测试与压测验收规范
+- [docs/04-offline-diagnosis.md](docs/04-offline-diagnosis.md) — 基线训练、异常证据与恢复条件
+- [聚合器压力实验](docs/05-聚合器压力实验.md) — 九组端点与时间窗口对照
+- [持续负载与内存](docs/06-持续负载与内存.md) — 聚合器改动前后对照与 Linux 回环负载
+- [Linux 验收记录](Linux验收.md) — 构建、回环流量、进程内存和挂载回收
+- [后续开发建议与路线图](docs/07-follow-up-recommendations.md) — 当前验证边界矩阵与 P0–P3 优先级建议
 - [docs/notes/verifier-pitfalls.md](docs/notes/verifier-pitfalls.md) — eBPF Verifier 与内核排错笔记
 - [docs/notes/benchmark-report-template.md](docs/notes/benchmark-report-template.md) — L3 性能压测报告模板
 
@@ -41,18 +66,19 @@ sudo apt update
 sudo apt install -y build-essential clang llvm libbpf-dev linux-tools-common \
   linux-tools-$(uname -r) pkg-config git curl
 
-# 2. 环境自检（确认内核 >= 5.8、BTF、clang、bpftool、Go >= 1.24）
+# 2. 确认已安装 Go >= 1.25，再检查内核 >= 5.8、BTF、clang 和 bpftool
 make check-env
 
-# 3. 拉取依赖并生成 go.sum
-make tidy
+# 3. 按仓库中的 go.mod 和 go.sum 拉取并核对依赖
+go mod download
+go mod verify
 
-# 4. 运行跨平台 ABI 单元测试
-make test-race
+# 4. Linux 下 make 会先导出缺失的内核头，再为测试和构建生成绑定
+# 更换内核后可运行 make -B vmlinux 强制刷新头文件
+make test-race build
 
-# 5. 导出当前内核 vmlinux.h、生成 bpf2go 绑定并编译 bin/probe
-make vmlinux
-make build
+# 5. 用固定样本检查压测统计，无需运行探针或 wrk
+make test-bench
 
 # 6. 运行 Phase 4 交互式 TUI（非 TTY 或 --headless 自动切换文本流）+ Prometheus :9090/metrics
 sudo ./bin/probe

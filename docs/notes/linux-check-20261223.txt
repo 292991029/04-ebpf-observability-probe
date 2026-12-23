@@ -1,0 +1,66 @@
+Linux (none) 6.8.0-139-generic #139-Ubuntu SMP PREEMPT_DYNAMIC Sat Aug  1 03:52:05 UTC 2026 x86_64 GNU/Linux
+-r--r--r--    1 root     root       6101404 Dec 23 09:49 /sys/kernel/btf/vmlinux
+[{"id":1,"type":"tracing","prog_id":2,"prog_type":"tracing","attach_type":"modify_return","target_obj_id":1,"target_btf_id":118147}]
+=== RUN   TestProbeSeriesBudget
+    lifecycle_linux_test.go:61: labels=1 series=1 overflow=0 heap=711 KiB RSS=12876 kB
+    lifecycle_linux_test.go:61: labels=16 series=16 overflow=0 heap=2720 KiB RSS=14848 kB
+    lifecycle_linux_test.go:61: labels=32 series=17 overflow=16 heap=2859 KiB RSS=15208 kB
+    lifecycle_linux_test.go:61: labels=4096 series=17 overflow=4080 heap=2869 KiB RSS=16592 kB
+--- PASS: TestProbeSeriesBudget (0.26s)
+=== RUN   TestProbeLoopback
+    lifecycle_linux_test.go:182: RSS idle=55108 kB, after 50 requests=55432 kB
+    lifecycle_linux_test.go:216: HTTP=100 Prometheus=100 JSONL=100 RSS after export=56120 kB
+    lifecycle_linux_test.go:240: diagnosis: 2 complete windows, 数据不足，尚未建立基线
+    lifecycle_linux_test.go:141: time=2026-12-23T09:49:49.352Z level=INFO msg="mini-pixie eBPF tracer started (headless mode; Ctrl+C to stop)" probe_pid=109 mode=l7 metrics_addr=127.0.0.1:45103 filter_pid=105 filter_cgroup_id=0 slow_sql=50ms tls_libs=[]
+        time=2026-12-23T09:49:52.433Z level=INFO msg="final probe stats" mode=l7 events_emitted=204 ringbuf_drops=0 map_full_drops=0 truncated_events=0 tls_suppressed=0 parsed_txns=100 stream_overflows=0 unknown_conns=0 cardinality_overflows=0
+
+--- PASS: TestProbeLoopback (8.85s)
+PASS
+BPF link list restored after shutdown.
+SUITE /work/aggregator.test
+5
+PASS
+SUITE /work/diagnose.test
+2
+PASS
+SUITE /work/diagnosis.test
+7
+PASS
+SUITE /work/discovery.test
+5
+PASS
+SUITE /work/ebpf.test
+5
+PASS
+SUITE /work/exporter.test
+3
+PASS
+SUITE /work/http1.test
+6
+PASS
+SUITE /work/mysql.test
+5
+PASS
+SUITE /work/probe.test
+4
+--- SKIP: TestProbeSeriesBudget (0.01s)
+--- SKIP: TestProbeLoopback (0.00s)
+PASS
+SUITE /work/protocol.test
+1
+PASS
+SUITE /work/redis.test
+4
+PASS
+SUITE /work/stream.test
+3
+PASS
+SUITE /work/tui.test
+1
+PASS
+ALL_TESTS_PASS
+[{"id":1,"type":"tracing","prog_id":2,"prog_type":"tracing","attach_type":"modify_return","target_obj_id":1,"target_btf_id":118147}]
+LINK_COUNT_RESTORED
+GUEST_PASS
+GUEST_DONE 0
+[   21.871724] reboot: Restarting system
