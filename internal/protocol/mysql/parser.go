@@ -27,6 +27,7 @@ const (
 	phaseIdle respPhase = iota
 	phaseAwaitFirstPacket
 	phaseColumnDefs
+	phasePostColDefs
 	phaseRows
 )
 
@@ -38,13 +39,21 @@ type pendingQuery struct {
 }
 
 // Parser implements a streaming MySQL Wire Protocol parser covering COM_QUERY,
-// COM_STMT_PREPARE/EXECUTE, COM_PING, OK/ERR packets, and multi-packet ResultSets.
+// COM_STMT_PREPARE/EXECUTE (with param/column definition packets), COM_PING,
+// OK/ERR packets, and both legacy EOF and MySQL 8.0 CLIENT_DEPRECATE_EOF ResultSets.
 type Parser struct {
 	reqBuf          []byte
 	respBuf         []byte
 	pending         []pendingQuery
+	readyTxns       []protocol.Transaction
 	stmtCache       map[uint32]pendingQuery
 	phase           respPhase
+	colsRemaining   int
+	skipPrepareDefs int
+	deprecateEOF    bool
+	sawPostColEOF   bool
+	postColEOFTs    uint64
+	lastColCount    int
 	slowThresholdNs uint64
 	overflows       uint64
 }
@@ -63,7 +72,13 @@ func (p *Parser) Reset() {
 	p.reqBuf = p.reqBuf[:0]
 	p.respBuf = p.respBuf[:0]
 	p.pending = p.pending[:0]
+	p.readyTxns = p.readyTxns[:0]
 	p.phase = phaseIdle
+	p.colsRemaining = 0
+	p.skipPrepareDefs = 0
+	p.sawPostColEOF = false
+	p.postColEOFTs = 0
+	p.lastColCount = 0
 }
 
 func (p *Parser) OverflowCount() uint64 {
@@ -81,7 +96,13 @@ func (p *Parser) Feed(dir protocol.Direction, role ebpf.ConnRole, data []byte, t
 	if isReq {
 		p.appendBounded(&p.reqBuf, data)
 		p.parseRequests(tsNs)
-		return nil, nil
+		if len(p.readyTxns) == 0 {
+			return nil, nil
+		}
+		out := make([]protocol.Transaction, len(p.readyTxns))
+		copy(out, p.readyTxns)
+		p.readyTxns = p.readyTxns[:0]
+		return out, nil
 	}
 
 	p.appendBounded(&p.respBuf, data)
@@ -111,10 +132,25 @@ func (p *Parser) parseRequests(tsNs uint64) {
 			continue
 		}
 
+		// Complete a pending zero-row CLIENT_DEPRECATE_EOF ResultSet before processing
+		// the next seq==0 command on the same connection.
+		if p.phase == phaseRows && p.sawPostColEOF && len(p.pending) == 1 {
+			p.deprecateEOF = true
+			q := p.pending[0]
+			p.pending = p.pending[1:]
+			p.readyTxns = append(p.readyTxns, p.buildTxn(q, 0, false, p.postColEOFTs))
+			p.sawPostColEOF = false
+			p.postColEOFTs = 0
+			p.phase = phaseIdle
+		}
+
 		// If previous response was truncated mid-resultset, resync on new seq==0 command.
 		if p.phase != phaseIdle && len(p.pending) == 0 {
 			p.phase = phaseIdle
+			p.colsRemaining = 0
+			p.sawPostColEOF = false
 		}
+		p.skipPrepareDefs = 0
 
 		cmd := payload[0]
 		switch cmd {
@@ -170,6 +206,12 @@ func (p *Parser) parseResponses(tsNs uint64) []protocol.Transaction {
 			continue
 		}
 
+		// Drain trailing param/column definition packets following COM_STMT_PREPARE_OK.
+		if p.skipPrepareDefs > 0 {
+			p.skipPrepareDefs--
+			continue
+		}
+
 		marker := payload[0]
 		switch p.phase {
 		case phaseAwaitFirstPacket:
@@ -187,6 +229,11 @@ func (p *Parser) parseResponses(tsNs uint64) []protocol.Transaction {
 						clear(p.stmtCache)
 					}
 					p.stmtCache[stmtID] = q
+					if len(payload) >= 9 {
+						numCols := int(binary.LittleEndian.Uint16(payload[5:7]))
+						numParams := int(binary.LittleEndian.Uint16(payload[7:9]))
+						p.skipPrepareDefs = numCols + numParams
+					}
 				}
 				txns = append(txns, p.buildTxn(q, 0, false, tsNs))
 				p.resetPhaseForNext()
@@ -198,34 +245,26 @@ func (p *Parser) parseResponses(tsNs uint64) []protocol.Transaction {
 				}
 				txns = append(txns, p.buildTxn(q, errCode, true, tsNs))
 				p.resetPhaseForNext()
+			case 0xFE: // Legacy EOF in prepare response (skip if stray)
+				if q.cmd == cmdStmtPrepare {
+					continue
+				}
+				p.colsRemaining = 0
+				p.lastColCount = 0
+				p.phase = phasePostColDefs
 			default:
 				// Column count packet starts a ResultSet.
-				p.phase = phaseColumnDefs
+				p.colsRemaining = int(marker)
+				p.lastColCount = p.colsRemaining
+				if p.colsRemaining > 0 && p.colsRemaining <= 250 {
+					p.phase = phaseColumnDefs
+				} else {
+					p.phase = phasePostColDefs
+				}
 			}
 
 		case phaseColumnDefs:
-			if marker == 0xFE && pktLen < 9 {
-				p.phase = phaseRows
-			} else if marker == 0xFF {
-				q := p.pending[0]
-				p.pending = p.pending[1:]
-				errCode := 0
-				if len(payload) >= 3 {
-					errCode = int(binary.LittleEndian.Uint16(payload[1:3]))
-				}
-				txns = append(txns, p.buildTxn(q, errCode, true, tsNs))
-				p.resetPhaseForNext()
-			}
-
-		case phaseRows:
-			if (marker == 0xFE || marker == 0x00) && pktLen < 9 {
-				if len(p.pending) > 0 {
-					q := p.pending[0]
-					p.pending = p.pending[1:]
-					txns = append(txns, p.buildTxn(q, 0, false, tsNs))
-				}
-				p.resetPhaseForNext()
-			} else if marker == 0xFF {
+			if marker == 0xFF {
 				if len(p.pending) > 0 {
 					q := p.pending[0]
 					p.pending = p.pending[1:]
@@ -236,7 +275,83 @@ func (p *Parser) parseResponses(tsNs uint64) []protocol.Transaction {
 					txns = append(txns, p.buildTxn(q, errCode, true, tsNs))
 				}
 				p.resetPhaseForNext()
+				continue
 			}
+			// Handle legacy unexpected early EOF if column count couldn't be determined.
+			if marker == 0xFE && pktLen < 9 {
+				p.colsRemaining = 0
+				p.sawPostColEOF = true
+				p.postColEOFTs = tsNs
+				p.phase = phaseRows
+				continue
+			}
+			p.colsRemaining--
+			if p.colsRemaining <= 0 {
+				p.phase = phasePostColDefs
+			}
+
+		case phasePostColDefs:
+			if marker == 0xFF {
+				if len(p.pending) > 0 {
+					q := p.pending[0]
+					p.pending = p.pending[1:]
+					errCode := 0
+					if len(payload) >= 3 {
+						errCode = int(binary.LittleEndian.Uint16(payload[1:3]))
+					}
+					txns = append(txns, p.buildTxn(q, errCode, true, tsNs))
+				}
+				p.resetPhaseForNext()
+				continue
+			}
+			if marker == 0xFE && pktLen < 9 {
+				if p.deprecateEOF {
+					// With CLIENT_DEPRECATE_EOF, a 0xFE packet right after column defs is the final OK for 0 rows.
+					if len(p.pending) > 0 {
+						q := p.pending[0]
+						p.pending = p.pending[1:]
+						txns = append(txns, p.buildTxn(q, 0, false, tsNs))
+					}
+					p.resetPhaseForNext()
+				} else {
+					// Ambiguous until either a row + second EOF (legacy) or a new command (deprecateEOF 0-row) arrives.
+					p.sawPostColEOF = true
+					p.postColEOFTs = tsNs
+					p.phase = phaseRows
+				}
+				continue
+			}
+			// Data row immediately followed column definitions -> server uses CLIENT_DEPRECATE_EOF.
+			p.deprecateEOF = true
+			p.sawPostColEOF = false
+			p.phase = phaseRows
+
+		case phaseRows:
+			if marker == 0xFF {
+				if len(p.pending) > 0 {
+					q := p.pending[0]
+					p.pending = p.pending[1:]
+					errCode := 0
+					if len(payload) >= 3 {
+						errCode = int(binary.LittleEndian.Uint16(payload[1:3]))
+					}
+					txns = append(txns, p.buildTxn(q, errCode, true, tsNs))
+				}
+				p.resetPhaseForNext()
+				continue
+			}
+			isTerminator := (marker == 0xFE && (pktLen < 9 || (p.deprecateEOF && pktLen <= 16))) ||
+				(marker == 0x00 && pktLen < 9 && !p.deprecateEOF)
+			if isTerminator {
+				if len(p.pending) > 0 {
+					q := p.pending[0]
+					p.pending = p.pending[1:]
+					txns = append(txns, p.buildTxn(q, 0, false, tsNs))
+				}
+				p.resetPhaseForNext()
+				continue
+			}
+			p.sawPostColEOF = false
 
 		default:
 			if len(p.pending) > 0 {
@@ -247,6 +362,10 @@ func (p *Parser) parseResponses(tsNs uint64) []protocol.Transaction {
 }
 
 func (p *Parser) resetPhaseForNext() {
+	p.colsRemaining = 0
+	p.sawPostColEOF = false
+	p.postColEOFTs = 0
+	p.lastColCount = 0
 	if len(p.pending) > 0 {
 		p.phase = phaseAwaitFirstPacket
 	} else {

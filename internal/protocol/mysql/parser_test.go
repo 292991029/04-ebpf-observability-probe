@@ -92,6 +92,85 @@ func TestParser_PreparedStatementFlow(t *testing.T) {
 	}
 }
 
+func TestParser_MySQL8DeprecateEOFResultSet(t *testing.T) {
+	p := NewParser(50_000_000)
+	query := append([]byte{cmdQuery}, []byte("SELECT id, status FROM orders WHERE id = 1")...)
+	_, _ = p.Feed(protocol.DirTX, ebpf.RoleClient, mysqlPkt(0, query), 1_000_000)
+
+	// MySQL 8.0 CLIENT_DEPRECATE_EOF omits the intermediate EOF between column defs and rows.
+	var resp []byte
+	resp = append(resp, mysqlPkt(1, []byte{0x02})...)                                 // 2 columns
+	resp = append(resp, mysqlPkt(2, []byte{0x03, 'd', 'e', 'f'})...)                  // col 1 def
+	resp = append(resp, mysqlPkt(3, []byte{0x03, 'd', 'e', 'f'})...)                  // col 2 def
+	resp = append(resp, mysqlPkt(4, []byte{0x01, '1', 0x04, 'P', 'A', 'I', 'D'})...)  // row 1
+	resp = append(resp, mysqlPkt(5, []byte{0xFE, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00})...) // OK-as-EOF
+
+	txns, err := p.Feed(protocol.DirRX, ebpf.RoleClient, resp, 6_000_000)
+	if err != nil || len(txns) != 1 {
+		t.Fatalf("expected 1 txn for MySQL 8.0 deprecate-EOF resultset, got %d (err=%v)", len(txns), err)
+	}
+	if !p.deprecateEOF {
+		t.Fatalf("expected parser to detect CLIENT_DEPRECATE_EOF")
+	}
+	if txns[0].Endpoint != "SELECT id, status FROM orders WHERE id = ?" || txns[0].LatencyNs != 5_000_000 {
+		t.Fatalf("unexpected txn: %+v", txns[0])
+	}
+}
+
+func TestParser_MySQL8DeprecateEOFZeroRows(t *testing.T) {
+	p := NewParser(50_000_000)
+	q1 := append([]byte{cmdQuery}, []byte("SELECT id FROM orders WHERE id = 999")...)
+	_, _ = p.Feed(protocol.DirTX, ebpf.RoleClient, mysqlPkt(0, q1), 100)
+
+	var r1 []byte
+	r1 = append(r1, mysqlPkt(1, []byte{0x01})...)
+	r1 = append(r1, mysqlPkt(2, []byte{0x03, 'd', 'e', 'f'})...)
+	r1 = append(r1, mysqlPkt(3, []byte{0xFE, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00})...)
+	if txns, _ := p.Feed(protocol.DirRX, ebpf.RoleClient, r1, 500); len(txns) != 0 {
+		t.Fatalf("expected ambiguous first 0-row EOF to defer completion, got %+v", txns)
+	}
+
+	// Next seq==0 query confirms the previous 0-row query completed under CLIENT_DEPRECATE_EOF.
+	q2 := append([]byte{cmdQuery}, []byte("SELECT id FROM orders WHERE id = 1")...)
+	flushed, _ := p.Feed(protocol.DirTX, ebpf.RoleClient, mysqlPkt(0, q2), 1000)
+	if len(flushed) != 1 || flushed[0].LatencyNs != 400 || !p.deprecateEOF {
+		t.Fatalf("expected deferred 0-row txn flushed on next command, got %+v", flushed)
+	}
+}
+
+func TestParser_PreparedStatementWithParamAndColDefs(t *testing.T) {
+	p := NewParser(50_000_000)
+
+	prepReq := append([]byte{cmdStmtPrepare}, []byte("SELECT COUNT(*) FROM orders WHERE user_id = ?")...)
+	_, _ = p.Feed(protocol.DirTX, ebpf.RoleClient, mysqlPkt(0, prepReq), 100)
+
+	// COM_STMT_PREPARE_OK with stmt_id=42, num_cols=1, num_params=1.
+	prepOK := make([]byte, 12)
+	prepOK[0] = 0x00
+	binary.LittleEndian.PutUint32(prepOK[1:5], 42)
+	binary.LittleEndian.PutUint16(prepOK[5:7], 1)
+	binary.LittleEndian.PutUint16(prepOK[7:9], 1)
+
+	var prepResp []byte
+	prepResp = append(prepResp, mysqlPkt(1, prepOK)...)
+	prepResp = append(prepResp, mysqlPkt(2, []byte{0x03, 'd', 'e', 'f'})...) // param def
+	prepResp = append(prepResp, mysqlPkt(3, []byte{0x03, 'd', 'e', 'f'})...) // col def
+
+	if txns, _ := p.Feed(protocol.DirRX, ebpf.RoleClient, prepResp, 200); len(txns) != 1 {
+		t.Fatalf("expected 1 PREPARE txn with defs drained, got %d", len(txns))
+	}
+
+	execReq := make([]byte, 5)
+	execReq[0] = cmdStmtExecute
+	binary.LittleEndian.PutUint32(execReq[1:5], 42)
+	_, _ = p.Feed(protocol.DirTX, ebpf.RoleClient, mysqlPkt(0, execReq), 1000)
+
+	txns, _ := p.Feed(protocol.DirRX, ebpf.RoleClient, mysqlPkt(1, []byte{0x00, 0x00, 0x00}), 2500)
+	if len(txns) != 1 || txns[0].Endpoint != "SELECT COUNT(*) FROM orders WHERE user_id = ?" || txns[0].LatencyNs != 1500 {
+		t.Fatalf("unexpected EXECUTE txn: %+v", txns)
+	}
+}
+
 func FuzzParse(f *testing.F) {
 	f.Add(mysqlPkt(0, append([]byte{cmdQuery}, []byte("SELECT 1")...)), mysqlPkt(1, []byte{0x00, 0x00}))
 	f.Add(mysqlPkt(0, append([]byte{cmdQuery}, []byte("BAD")...)), mysqlPkt(1, []byte{0xFF, 0x10, 0x04}))
