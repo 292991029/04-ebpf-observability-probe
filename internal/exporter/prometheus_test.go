@@ -37,6 +37,7 @@ func TestExporter_ContractMetricsAndDeltas(t *testing.T) {
 
 	exp.SyncKernelStats(ebpf.Stats{EventsEmitted: 100, RingbufDrops: 2, TLSSuppressed: 5}, 12, 1)
 	exp.SyncKernelStats(ebpf.Stats{EventsEmitted: 150, RingbufDrops: 2, TLSSuppressed: 9}, 10, 3)
+	exp.SetActiveIncidents(2)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
@@ -51,6 +52,7 @@ func TestExporter_ContractMetricsAndDeltas(t *testing.T) {
 		`ebpf_probe_ringbuf_dropped_total 2`,
 		`ebpf_probe_events_emitted_total{type="all"} 150`,
 		`ebpf_probe_cardinality_overflow_total 3`,
+		`ebpf_probe_active_incidents 2`,
 	}
 	for _, want := range wantContains {
 		if !strings.Contains(body, want) {

@@ -83,8 +83,8 @@ make test-bench
 # 6. 运行 Phase 4 交互式 TUI（非 TTY 或 --headless 自动切换文本流）+ Prometheus :9090/metrics
 sudo ./bin/probe
 # 可选参数：
-# sudo ./bin/probe --headless --metrics-addr :9090 --window 10s --enable-tls=true --slow-sql=50ms
-# sudo ./bin/probe --ssl-lib=/lib/x86_64-linux-gnu/libssl.so.3
+# sudo ./bin/probe --headless --metrics-addr :9090 --window 10s --workers 4 --seed-existing=true --dedup-same-host=false
+# sudo ./bin/probe --enable-tls=true --slow-sql=50ms --ssl-lib=/lib/x86_64-linux-gnu/libssl.so.3
 # sudo ./bin/probe --mode l4 --pid <PID> --cgroup-id <ID> --log-level debug
 
 # 查看 Prometheus 指标

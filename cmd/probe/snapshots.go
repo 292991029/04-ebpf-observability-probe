@@ -36,9 +36,10 @@ func createSnapshotFile(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_WRONLY|os.O_EXCL|os.O_CREATE, 0600)
 }
 
-func writeWindow(w io.Writer, agg *aggregator.Aggregator, end time.Time, st ebpf.Stats, rs stream.Stats) error {
+func buildWindow(agg *aggregator.Aggregator, end time.Time, st ebpf.Stats, rs stream.Stats) (diagnosis.Frame[windowSummary], diagnosis.Window) {
 	// A bucket is labelled by its starting second. Exclude the new second.
 	s := agg.Snapshot(end.Add(-time.Nanosecond))
+	diagEps := make([]diagnosis.Endpoint, len(s.Endpoints))
 	for i := range s.Endpoints {
 		ep := &s.Endpoints[i]
 		// Normalized SQL and Redis labels can still contain table names or
@@ -47,12 +48,41 @@ func writeWindow(w io.Writer, agg *aggregator.Aggregator, end time.Time, st ebpf
 			id := sha256.Sum256([]byte(ep.Endpoint))
 			ep.Endpoint = fmt.Sprintf("%s-%x", ep.Protocol, id[:8])
 		}
+		diagEps[i] = diagnosis.Endpoint{
+			Route:  diagnosis.Route{Service: ep.Service, Protocol: ep.Protocol, Endpoint: ep.Endpoint},
+			Sample: diagnosis.Sample{Count: ep.Count, Errors: ep.Errors, P99Ms: ep.P99Ms},
+		}
 	}
-	return json.NewEncoder(w).Encode(diagnosis.Frame[windowSummary]{
+	diagEdges := make([]diagnosis.Edge, len(s.Edges))
+	for i, e := range s.Edges {
+		diagEdges[i] = diagnosis.Edge{
+			Link:   diagnosis.Link{SrcService: e.SrcService, DstService: e.DstService, Protocol: e.Protocol},
+			Sample: diagnosis.Sample{Count: e.Count, Errors: e.Errors, P99Ms: e.P99Ms},
+		}
+	}
+	utcEnd := end.UTC()
+	frame := diagnosis.Frame[windowSummary]{
 		Snapshot: windowSummary{
-			WindowSec: s.WindowSec, CapturedAt: end.UTC(),
+			WindowSec: s.WindowSec, CapturedAt: utcEnd,
 			Endpoints: s.Endpoints, Edges: s.Edges, CardinalityOverflows: s.CardinalityOverflows,
 		},
 		RingbufDrops: st.RingbufDrops, MapFullDrops: st.MapFullDrops, StreamOverflows: rs.StreamOverflows,
-	})
+	}
+	win := diagnosis.Window{
+		Snapshot: diagnosis.Snapshot{
+			WindowSec: s.WindowSec, CapturedAt: utcEnd,
+			Endpoints: diagEps, Edges: diagEdges, CardinalityOverflows: s.CardinalityOverflows,
+		},
+		RingbufDrops: st.RingbufDrops, MapFullDrops: st.MapFullDrops, StreamOverflows: rs.StreamOverflows,
+	}
+	return frame, win
+}
+
+func writeWindowFrame(w io.Writer, frame diagnosis.Frame[windowSummary]) error {
+	return json.NewEncoder(w).Encode(frame)
+}
+
+func writeWindow(w io.Writer, agg *aggregator.Aggregator, end time.Time, st ebpf.Stats, rs stream.Stats) error {
+	frame, _ := buildWindow(agg, end, st, rs)
+	return writeWindowFrame(w, frame)
 }

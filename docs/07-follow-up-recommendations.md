@@ -15,10 +15,10 @@
 | HTTP/1.1 回环采集与计数一致性 | ✅ 已实机验证 | 100 次基础回环 + 20,307 次持续负载均满足 `sent == parsed == jsonl`，`ringbuf_drops=0` |
 | 聚合器内存控制（稀疏 → HDR） | ✅ 已验证 | 2,048 低频端点堆占用从 279,312 KiB 降至 608.1 KiB；4,096 端点 Linux 持续负载 RSS 稳在 50–62 MiB |
 | Prometheus 导出器与基数封顶 | ✅ 已验证 | 单测与 Linux 回环验证 7 项指标及 `{__overflow__}` 共享折叠桶 |
-| 离线快照与异常诊断（`cmd/diagnose`） | ✅ 已离线验证 | 合成 20 窗回归及 Linux 回环 2 窗回放通过；阈值尚未用真实故障流量校准 |
+| 离线快照与异常诊断（`cmd/diagnose`） | ✅ 已离线验证 | 合成 20 窗回归及 Linux 回环 2 窗回放通过；已新增 `StreamAnalyzer` 在线闭环接入探针、Prometheus `ebpf_probe_active_incidents` 与 TUI 告警栏（待 Go/Linux 复测）；阈值尚未用真实故障流量校准 |
 | Go 协议解析器单测与 `bench_test.sh` | ✅ 已离线验证 | Windows 13 包 51 项竞态单测通过；`bench_test.sh` 离线统计逻辑通过 |
 | **OpenSSL 3.x HTTPS（`SSL_read/write[_ex]`）** | ❌ 待实机验证 | QEMU 验收显式禁用了 TLS；尚未在真实 `libssl.so.3`（Ubuntu 24.04 `3.0.13`）上实测明文抓取与密文抑制 |
-| **MySQL 慢查询 / Redis 热点 Key 实流量** | ❌ 待实机验证 | 仅通过离线单测与 `Reassembler` 集成单测，尚未接真实 `mysql:8.0` / `redis:7-alpine` 容器抓包 |
+| **MySQL 慢查询 / Redis 热点 Key 实流量** | ❌ 待实机验证 | 已补齐 MySQL 8.0 `CLIENT_DEPRECATE_EOF` 与 `COM_STMT_PREPARE` 定义包状态机修复及单测，尚未接真实 `mysql:8.0` / `redis:7-alpine` 容器抓包 |
 | **Docker Compose 多容器与 `/proc/<pid>/root`** | ❌ 待实机验证 | `demo/docker-compose.yml` 与容器内 `libssl.so` 扫描路径尚未在完整 Ubuntu VM 中拉起测试 |
 | **交互式 `bubbletea/v2` TUI** | ❌ 待实机验证 | 仅通过无 TTY/headless 模式与 mock `Model` 单测，尚未在真实终端（含 80×24 小窗口）交互测试 |
 | **完整 Ubuntu 原生构建与 `wrk` 基准压测** | ❌ 待实机验证 | 当前 Linux 产物为 Windows 交叉编译 + QEMU 软件模拟，**不代表生产吞吐或真实 `< 2%` CPU / `< +0.2ms` 开销** |
@@ -42,11 +42,9 @@
 
 ### P1（真实场景可靠性与长期运行补强）
 1. **探针启动前既有长连接的懒发现（Lazy Discovery）**
-   - 现状：连接池（MySQL / Redis / Keep-Alive）在探针启动前已完成 `connect`/`accept`，内核 `conn_info_map` 为空，导致这些连接上的后续流量被 O(1) 过滤掉。
-   - 建议：在用户态或启动阶段扫描目标进程 `/proc/<tgid>/fd` + `/proc/<tgid>/net/tcp[6]`（或通过内核 `bpf_get_current_task_btf()`）按需补全已有 TCP socket 四元组。
-2. **同机双侧观测去重与拓扑归因**
-   - 现状：当 `nginx → api-server` 同处一台主机时，Client 与 Server 两侧均会产生事件，拓扑/QPS 需防止双倍计入。
-   - 建议：明确归口径（例如拓扑边优先保留 Server 侧或按角色标签区分 `role=server|client`），并在 `docs/02-system-architecture-spec.md` 与 `aggregator` 测试中锁定行为。
+   - **现状：已实现用户态预填充**（`internal/discovery/proc_sockets*.go` + `Loader.SeedExistingConns`，默认 `--seed-existing=true` 启动时扫描 `/proc/<pid>/fd` 与 `/proc/<pid>/net/tcp{,6}` 预填 `conn_info_map`），**待 Ubuntu 24.04 实机验证**。
+2. **同机双侧观测去重与角色归因**
+   - **现状：已实现可选客户端镜像去重**（`internal/stream/dedup.go` + `--dedup-same-host`，按 TTL 抑制同机已观测 Server 侧的镜像 Client 事务），**待实机多容器压测验证并确定是否设为默认开启**。
 3. **进程级标签预算的宽限期回收（TTL / LRU）**
    - 现状：`Expire()` 已释放过期样本内存，但 `endpoints` / `edges` / `hotKeys` 的 Map Key 仍永久保留以防 Prometheus 序列无界增长。在频繁滚动发布或临时端口场景下，长期运行后旧服务会占满 2,048 个明细名额，迫使新服务落入 `__overflow__`。
    - 建议：先用固定滚动替换用例量化新端点被折叠的比例；再设计带长宽限期（如 1h 空闲）的 Key 回收，并同步调用 Prometheus `DeleteLabelValues` 避免导出侧残留僵尸序列。

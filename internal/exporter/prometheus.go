@@ -30,6 +30,7 @@ type Exporter struct {
 	ringbufDroppedTotal prometheus.Counter
 	eventsEmittedTotal  *prometheus.CounterVec
 	cardOverflowTotal   prometheus.Counter
+	activeIncidents     prometheus.Gauge
 
 	mu             sync.Mutex
 	lastKernel     ebpf.Stats
@@ -70,6 +71,10 @@ func New() *Exporter {
 			Name: "ebpf_probe_cardinality_overflow_total",
 			Help: "Total endpoints collapsed due to cardinality cap.",
 		}),
+		activeIncidents: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "ebpf_probe_active_incidents",
+			Help: "Current number of active online anomaly incidents.",
+		}),
 	}
 
 	reg.MustRegister(
@@ -80,6 +85,7 @@ func New() *Exporter {
 		e.ringbufDroppedTotal,
 		e.eventsEmittedTotal,
 		e.cardOverflowTotal,
+		e.activeIncidents,
 	)
 	return e
 }
@@ -138,6 +144,14 @@ func (e *Exporter) SyncKernelStats(st ebpf.Stats, activeConns int, cardinalityOv
 	e.activeConns.WithLabelValues("tcp", "any").Set(float64(activeConns))
 	e.lastKernel = st
 	e.lastCardOverfl = cardinalityOverflows
+}
+
+// SetActiveIncidents updates the gauge reflecting online diagnosis state.
+func (e *Exporter) SetActiveIncidents(n int) {
+	if n < 0 {
+		n = 0
+	}
+	e.activeIncidents.Set(float64(n))
 }
 
 func (e *Exporter) Handler() http.Handler {

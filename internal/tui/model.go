@@ -53,6 +53,8 @@ type HealthSnapshot struct {
 	EventsEmitted   uint64
 	StreamOverflows uint64
 	CardOverflows   uint64
+	ActiveIncidents int
+	LatestAlert     string
 }
 
 type SnapshotProvider interface {
@@ -170,11 +172,12 @@ func (m Model) View() tea.View {
 
 	line := strings.Repeat("-", 94)
 	fmt.Fprintf(&b, "+%s+\n", line)
-	fmt.Fprintf(&b, "| mini-pixie | %s | TLS: %s | Conns: %d | Drop: %d | Sort: %s%s\n",
+	fmt.Fprintf(&b, "| mini-pixie | %s | TLS: %s | Conns: %d | Drop: %d | Alerts: %d | Sort: %s%s\n",
 		fallback(m.health.KernelInfo, "Linux eBPF"),
 		tlsStatus,
 		m.health.ActiveConns,
 		m.health.RingbufDrops,
+		m.health.ActiveIncidents,
 		m.sortMode,
 		pauseTag,
 	)
@@ -190,6 +193,11 @@ func (m Model) View() tea.View {
 	}
 	fmt.Fprintf(&b, "| %s\n", strings.Join(tabRow, "  "))
 	fmt.Fprintf(&b, "+%s+\n", line)
+
+	if m.health.ActiveIncidents > 0 && m.health.LatestAlert != "" {
+		fmt.Fprintf(&b, "| [ALERT] %s\n", truncate(m.health.LatestAlert, 84))
+		fmt.Fprintf(&b, "+%s+\n", line)
+	}
 
 	if m.searching || m.filter != "" {
 		cursor := ""

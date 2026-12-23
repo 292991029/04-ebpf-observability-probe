@@ -41,10 +41,12 @@ func TestModel_TabsSortPauseFilterAndRender(t *testing.T) {
 			},
 		},
 		health: HealthSnapshot{
-			KernelInfo:   "Kernel 6.8",
-			TLSLibs:      []string{"/lib/x86_64-linux-gnu/libssl.so.3"},
-			ActiveConns:  4,
-			RingbufDrops: 0,
+			KernelInfo:      "Kernel 6.8",
+			TLSLibs:         []string{"/lib/x86_64-linux-gnu/libssl.so.3"},
+			ActiveConns:     4,
+			RingbufDrops:    0,
+			ActiveIncidents: 1,
+			LatestAlert:     "nginx /fast: P99 45ms > 20ms",
 		},
 	}
 
@@ -53,7 +55,7 @@ func TestModel_TabsSortPauseFilterAndRender(t *testing.T) {
 	if !view.AltScreen {
 		t.Fatalf("expected AltScreen=true on bubbletea v2 View")
 	}
-	if !strings.Contains(view.Content, "/fast") || !strings.Contains(view.Content, "TLS: ON (1 libs)") {
+	if !strings.Contains(view.Content, "/fast") || !strings.Contains(view.Content, "TLS: ON (1 libs)") || !strings.Contains(view.Content, "[ALERT] nginx /fast") {
 		t.Fatalf("overview view missing expected fields:\n%s", view.Content)
 	}
 
