@@ -98,3 +98,32 @@ func TestModel_TabsSortPauseFilterAndRender(t *testing.T) {
 		t.Fatalf("expected non-nil quit cmd")
 	}
 }
+
+func TestTruncateUTF8AndSanitizeANSI(t *testing.T) {
+	got := truncate("你好世界这是一个很长的标题", 8)
+	if got != "你好世界这..." {
+		t.Fatalf("UTF-8 truncate = %q, want %q", got, "你好世界这...")
+	}
+	cleaned := sanitizeText("\x1b[31mred\x1b[0m\r\nline\x1b]0;title\x07")
+	if strings.Contains(cleaned, "\x1b") || strings.Contains(cleaned, "\r") || strings.Contains(cleaned, "\n") {
+		t.Fatalf("ANSI/control chars leaked: %q", cleaned)
+	}
+}
+
+func TestRenderSlowHot_FilterBeforeTop6(t *testing.T) {
+	var hot []aggregator.HotKeyStat
+	for i := 0; i < 8; i++ {
+		hot = append(hot, aggregator.HotKeyStat{Service: "redis", Endpoint: "GET other:*", Count: uint64(100 - i), QPS: 10})
+	}
+	hot = append(hot, aggregator.HotKeyStat{Service: "redis", Endpoint: "GET target:*", Count: 1, QPS: 0.1})
+
+	m := NewModel(mockProvider{
+		snap: aggregator.Snapshot{WindowSec: 10, HotKeys: hot},
+	})
+	m.activeTab = TabSlowHot
+	m.filter = "target"
+	content := m.View().Content
+	if !strings.Contains(content, "GET target:*") {
+		t.Fatalf("expected filtered hot key ranked below top 6 to appear:\n%s", content)
+	}
+}

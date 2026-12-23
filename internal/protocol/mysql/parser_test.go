@@ -186,6 +186,106 @@ func TestParser_OrigLenTruncatedResultSet(t *testing.T) {
 	}
 }
 
+func TestParser_HandshakeAuthFlowAndBinaryRow(t *testing.T) {
+	p := NewParser(50_000_000)
+
+	// Server Initial Handshake Greeting (seq=0, proto=0x0a) + client response (seq=1)
+	// + AuthSwitch (seq=2) + auth reply (seq=3) + Auth OK (seq=4).
+	greeting := append([]byte{0x0a}, []byte("8.0.36\x00\x01\x02\x03\x04")...)
+	_, _ = p.Feed(protocol.DirRX, ebpf.RoleClient, mysqlPkt(0, greeting), 10)
+	_, _ = p.Feed(protocol.DirTX, ebpf.RoleClient, mysqlPkt(1, []byte{0x01, 0x02, 0x03}), 20)
+	_, _ = p.Feed(protocol.DirRX, ebpf.RoleClient, mysqlPkt(2, []byte{0xFE, 'm', 'y', 's', 'q', 'l', 0x00}), 30)
+	_, _ = p.Feed(protocol.DirTX, ebpf.RoleClient, mysqlPkt(3, []byte{0xaa, 0xbb}), 40)
+	if txns, _ := p.Feed(protocol.DirRX, ebpf.RoleClient, mysqlPkt(4, []byte{0x00, 0x00, 0x00}), 50); len(txns) != 0 {
+		t.Fatalf("handshake must not emit txns: %+v", txns)
+	}
+
+	// COM_STMT_EXECUTE returning a <9B binary row starting with 0x00 must not end ResultSet early.
+	execReq := make([]byte, 5)
+	execReq[0] = cmdStmtExecute
+	binary.LittleEndian.PutUint32(execReq[1:5], 99)
+	_, _ = p.Feed(protocol.DirTX, ebpf.RoleClient, mysqlPkt(0, execReq), 100)
+
+	var resp []byte
+	resp = append(resp, mysqlPkt(1, []byte{0x01})...)                             // 1 column
+	resp = append(resp, mysqlPkt(2, []byte{0x03, 'd', 'e', 'f'})...)            // col def
+	resp = append(resp, mysqlPkt(3, []byte{0xFE, 0x00, 0x00, 0x02, 0x00})...)   // EOF
+	resp = append(resp, mysqlPkt(4, []byte{0x00, 0x00, 0x01, 0x00, 0x00, 0x00})...) // <9B binary row starting with 0x00
+	if txns, _ := p.Feed(protocol.DirRX, ebpf.RoleClient, resp, 200); len(txns) != 0 {
+		t.Fatalf("short 0x00 binary row must not terminate resultset prematurely: %+v", txns)
+	}
+	txns, _ := p.Feed(protocol.DirRX, ebpf.RoleClient, mysqlPkt(5, []byte{0xFE, 0x00, 0x00, 0x02, 0x00}), 300)
+	if len(txns) != 1 || txns[0].LatencyNs != 200 {
+		t.Fatalf("expected ResultSet to finish on trailing EOF, got %+v", txns)
+	}
+}
+
+func TestNormalizeSQL_CommentsHexAndUTF8(t *testing.T) {
+	verb, fp := NormalizeSQL("SELECT /* user=alice */ id, 0xdeadbeef FROM orders -- secret note\nWHERE tag = '中文' # tail comment\nAND n = 42;")
+	if verb != "SELECT" {
+		t.Fatalf("verb = %q, want SELECT", verb)
+	}
+	want := "SELECT id, ? FROM orders WHERE tag = ? AND n = ?"
+	if fp != want {
+		t.Fatalf("fp = %q, want %q", fp, want)
+	}
+
+	// Ensure >160 rune SQL with multibyte UTF-8 characters truncates safely.
+	longSQL := "SELECT "
+	for i := 0; i < 60; i++ {
+		longSQL += "中文列,"
+	}
+	_, longFP := NormalizeSQL(longSQL)
+	if len([]rune(longFP)) != maxFingerprintLen {
+		t.Fatalf("rune len = %d, want %d", len([]rune(longFP)), maxFingerprintLen)
+	}
+	for i, r := range longFP {
+		if r == '\uFFFD' {
+			t.Fatalf("invalid UTF-8 replacement char at %d in %q", i, longFP)
+		}
+	}
+}
+
+func TestParser_TruncatedComQueryRecovery(t *testing.T) {
+	p := NewParser(50_000_000)
+	// Header declares 2000-byte COM_QUERY, only short prefix captured (origLen=2004).
+	partial := []byte{0xD0, 0x07, 0x00, 0x00, cmdQuery}
+	partial = append(partial, []byte("SELECT * FROM audit_log WHERE id = 12345")...)
+	_, _ = p.FeedChunk(protocol.DirTX, ebpf.RoleClient, partial, 2004, 1000)
+	txns, _ := p.Feed(protocol.DirRX, ebpf.RoleClient, mysqlPkt(1, []byte{0x00, 0x00, 0x00}), 2000)
+	if len(txns) != 1 || txns[0].Endpoint != "SELECT * FROM audit_log WHERE id = ?" {
+		t.Fatalf("expected truncated COM_QUERY recovered, got %+v", txns)
+	}
+}
+
+func TestParser_TruncatedLargeComQueryOver16KBAndZeroRowFlush(t *testing.T) {
+	p := NewParser(50_000_000)
+
+	// Start with a 0-row CLIENT_DEPRECATE_EOF ResultSet left waiting for confirmation.
+	q1 := append([]byte{cmdQuery}, []byte("SELECT id FROM orders WHERE id = 999")...)
+	_, _ = p.Feed(protocol.DirTX, ebpf.RoleClient, mysqlPkt(0, q1), 100)
+	var r1 []byte
+	r1 = append(r1, mysqlPkt(1, []byte{0x01})...)
+	r1 = append(r1, mysqlPkt(2, []byte{0x03, 'd', 'e', 'f'})...)
+	r1 = append(r1, mysqlPkt(3, []byte{0xFE, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00})...)
+	if txns, _ := p.Feed(protocol.DirRX, ebpf.RoleClient, r1, 500); len(txns) != 0 {
+		t.Fatalf("expected ambiguous 0-row EOF to defer completion, got %+v", txns)
+	}
+
+	// Next command is a >16KB truncated COM_QUERY (pktLen = 32768 = 0x008000, origLen = 32772).
+	partial := []byte{0x00, 0x80, 0x00, 0x00, cmdQuery}
+	partial = append(partial, []byte("SELECT * FROM bulk_items WHERE code = 'abc'")...)
+	flushed, _ := p.FeedChunk(protocol.DirTX, ebpf.RoleClient, partial, 32772, 1000)
+	if len(flushed) != 1 || flushed[0].LatencyNs != 400 || !p.deprecateEOF {
+		t.Fatalf("expected deferred 0-row txn flushed before >16KB truncated COM_QUERY, got %+v", flushed)
+	}
+
+	txns, _ := p.Feed(protocol.DirRX, ebpf.RoleClient, mysqlPkt(1, []byte{0x00, 0x00, 0x00}), 2500)
+	if len(txns) != 1 || txns[0].Endpoint != "SELECT * FROM bulk_items WHERE code = ?" || txns[0].LatencyNs != 1500 {
+		t.Fatalf("expected >16KB truncated COM_QUERY recovered and completed, got %+v", txns)
+	}
+}
+
 func FuzzParse(f *testing.F) {
 	f.Add(mysqlPkt(0, append([]byte{cmdQuery}, []byte("SELECT 1")...)), mysqlPkt(1, []byte{0x00, 0x00}))
 	f.Add(mysqlPkt(0, append([]byte{cmdQuery}, []byte("BAD")...)), mysqlPkt(1, []byte{0xFF, 0x10, 0x04}))

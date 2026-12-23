@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"syscall"
 )
 
 const (
@@ -19,8 +21,8 @@ type netNSTable struct {
 }
 
 // DiscoverExistingConns scans /proc for already-ESTABLISHED TCP sockets belonging to
-// target processes (or all non-self processes when filterTgid == 0).
-func DiscoverExistingConns(filterTgid, selfTgid uint32) []ExistingConn {
+// target processes matching filterTgid and filterCgroupID (0 disables each filter).
+func DiscoverExistingConns(filterTgid uint32, filterCgroupID uint64, selfTgid uint32) []ExistingConn {
 	var pids []string
 	if filterTgid != 0 {
 		pids = []string{strconv.FormatUint(uint64(filterTgid), 10)}
@@ -49,6 +51,12 @@ func DiscoverExistingConns(filterTgid, selfTgid uint32) []ExistingConn {
 			continue
 		}
 		tgid := uint32(pid64)
+		if filterCgroupID != 0 {
+			cgID, ok := processCgroupID(pidStr)
+			if !ok || cgID != filterCgroupID {
+				continue
+			}
+		}
 
 		nsLink, err := os.Readlink(filepath.Join("/proc", pidStr, "ns", "net"))
 		if err != nil {
@@ -102,6 +110,27 @@ func DiscoverExistingConns(filterTgid, selfTgid uint32) []ExistingConn {
 		}
 	}
 	return out
+}
+
+func processCgroupID(pidStr string) (uint64, bool) {
+	raw, err := os.ReadFile(filepath.Join("/proc", pidStr, "cgroup"))
+	if err != nil {
+		return 0, false
+	}
+	rel, ok := ParseCgroupV2RelPath(string(raw))
+	if !ok {
+		return 0, false
+	}
+	rel = strings.TrimPrefix(filepath.Clean("/"+rel), "/")
+	fi, err := os.Stat(filepath.Join("/sys/fs/cgroup", rel))
+	if err != nil {
+		return 0, false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return st.Ino, true
 }
 
 func loadNetTable(pidStr string) netNSTable {

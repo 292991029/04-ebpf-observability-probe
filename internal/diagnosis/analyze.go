@@ -117,7 +117,7 @@ func (t *track) step(p Point, related []string, report *Report) {
 
 // Compare only observed, outgoing service edges in the same window. There
 // is no request identifier, so a match must never be described as a cause.
-func companions(s Snapshot, refs map[Link]*reference) map[string][]string {
+func companions(s Snapshot, refs map[Link]*reference, edgeCap int) map[string][]string {
 	out := make(map[string][]string)
 	for _, e := range s.Edges {
 		if e.Count < MinRequests || e.SrcService == "__overflow__" || e.DstService == "__overflow__" {
@@ -125,6 +125,9 @@ func companions(s Snapshot, refs map[Link]*reference) map[string][]string {
 		}
 		r := refs[e.Link]
 		if r == nil {
+			if edgeCap > 0 && len(refs) >= edgeCap {
+				continue
+			}
 			r = new(reference)
 			refs[e.Link] = r
 		}
@@ -145,10 +148,13 @@ func companions(s Snapshot, refs map[Link]*reference) map[string][]string {
 }
 
 type analyzer struct {
-	report Report
-	routes map[Route]*track
-	edges  map[Link]*reference
-	prev   *Window
+	report     Report
+	routes     map[Route]*track
+	edges      map[Link]*reference
+	prev       *Window
+	eventCap   int
+	qualityCap int
+	edgeCap    int
 }
 
 func (a *analyzer) add(w Window, missingCounters bool) error {
@@ -167,7 +173,7 @@ func (a *analyzer) add(w Window, missingCounters bool) error {
 	}
 	var evidence map[string][]string
 	if issue == "" {
-		evidence = companions(s, a.edges)
+		evidence = companions(s, a.edges, a.edgeCap)
 	}
 	rows := make(map[Route]Sample, len(s.Endpoints))
 	for _, e := range s.Endpoints {
@@ -207,6 +213,18 @@ func (a *analyzer) add(w Window, missingCounters bool) error {
 	}
 	if len(notes) != 0 {
 		r.Quality = append(r.Quality, QualityNote{s.CapturedAt, strings.Join(notes, "，")})
+	}
+	if a.eventCap > 0 && len(r.Events) > a.eventCap {
+		excess := len(r.Events) - a.eventCap
+		copy(r.Events, r.Events[excess:])
+		clear(r.Events[a.eventCap:])
+		r.Events = r.Events[:a.eventCap]
+	}
+	if a.qualityCap > 0 && len(r.Quality) > a.qualityCap {
+		excess := len(r.Quality) - a.qualityCap
+		copy(r.Quality, r.Quality[excess:])
+		clear(r.Quality[a.qualityCap:])
+		r.Quality = r.Quality[:a.qualityCap]
 	}
 	a.prev = &w
 	return nil

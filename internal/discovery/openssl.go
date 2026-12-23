@@ -13,6 +13,10 @@ var targetOpenSSLSymbols = []string{
 	"SSL_write_ex",
 	"SSL_read",
 	"SSL_read_ex",
+	"SSL_do_handshake",
+	"SSL_accept",
+	"SSL_connect",
+	"SSL_free",
 }
 
 var defaultOpenSSLPaths = []string{
@@ -20,6 +24,10 @@ var defaultOpenSSLPaths = []string{
 	"/usr/lib/x86_64-linux-gnu/libssl.so.3",
 	"/lib/x86_64-linux-gnu/libssl.so.1.1",
 	"/usr/lib/x86_64-linux-gnu/libssl.so.1.1",
+	"/lib/aarch64-linux-gnu/libssl.so.3",
+	"/usr/lib/aarch64-linux-gnu/libssl.so.3",
+	"/lib/aarch64-linux-gnu/libssl.so.1.1",
+	"/usr/lib/aarch64-linux-gnu/libssl.so.1.1",
 	"/usr/lib64/libssl.so.3",
 	"/usr/lib64/libssl.so.1.1",
 	"/lib/libssl.so.3",
@@ -62,6 +70,9 @@ func InspectOpenSSLSymbols(path string) ([]string, error) {
 
 	names := make([]string, 0, len(syms))
 	for _, sym := range syms {
+		if sym.Section == elf.SHN_UNDEF {
+			continue
+		}
 		if sym.Name != "" && !slices.Contains(names, sym.Name) {
 			names = append(names, sym.Name)
 		}
@@ -103,16 +114,24 @@ func DiscoverOpenSSLLibs(explicit []string) []OpenSSLLib {
 	return libs
 }
 
-// parseProcMapsLine extracts a libssl.so path from one /proc/<pid>/maps line.
+// parseProcMapsLine extracts a libssl.so path from one /proc/<pid>/maps line,
+// preserving paths that contain spaces.
 func parseProcMapsLine(line string) string {
-	fields := strings.Fields(line)
-	if len(fields) < 6 {
+	s := strings.TrimSpace(line)
+	// Skip the first 5 whitespace-separated fields: addr, perms, offset, dev, inode.
+	for i := 0; i < 5; i++ {
+		sp := strings.IndexAny(s, " \t")
+		if sp < 0 {
+			return ""
+		}
+		s = strings.TrimLeft(s[sp:], " \t")
+	}
+	if s == "" || strings.Contains(s, "(deleted)") {
 		return ""
 	}
-	path := fields[len(fields)-1]
-	base := filepath.Base(path)
-	if strings.HasPrefix(base, "libssl.so") && !strings.Contains(path, "(deleted)") {
-		return path
+	base := filepath.Base(s)
+	if strings.HasPrefix(base, "libssl.so") {
+		return s
 	}
 	return ""
 }

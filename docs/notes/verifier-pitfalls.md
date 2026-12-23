@@ -1,6 +1,6 @@
 # eBPF Verifier 与内核实战踩坑笔记
 
-> 本文件按 [03-engineering-standards.md](file:///d:/agy%20develop/04-ebpf-observability-probe/docs/03-engineering-standards.md) 第 6 节模板持续沉淀。  
+> 本文件按 [03-engineering-standards.md](../03-engineering-standards.md) 第 6 节模板持续沉淀。
 > Phase 1 实机调试过程中遇到的 Verifier 拒绝日志、CO-RE 兼容问题与 uprobe 异常均按时间追加于此。
 
 ---

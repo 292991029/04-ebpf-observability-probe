@@ -93,7 +93,9 @@ static __always_inline void close_conn_by_key(__u64 pid_tgid, __u64 cgroup_id, c
 	if (sock_ptr != 0)
 		bpf_map_delete_elem(&sock_to_conn_map, &sock_ptr);
 
-	emit_conn_event(EVENT_CONN_CLOSE, pid_tgid, cgroup_id, ckey->fd, conn_seq, is_tls, &tuple);
+	/* Preserve owning connection TGID when tcp_close runs in another thread/process. */
+	__u64 owner_pid_tgid = ((__u64)ckey->tgid << 32) | (__u32)pid_tgid;
+	emit_conn_event(EVENT_CONN_CLOSE, owner_pid_tgid, cgroup_id, ckey->fd, conn_seq, is_tls, &tuple);
 }
 
 /* ---------------- Client Connect Path ---------------- */

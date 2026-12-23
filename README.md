@@ -33,13 +33,13 @@ go run ./cmd/diagnose --demo-normal
   - 用户态新增协议 Sniffer（HTTP/1.1 → Redis RESP → MySQL Wire）、HTTP/1.1 流式解析器（Keep-Alive、Chunked、截断重同步、路径归一化 `:id`、Fuzzing）与连接流重组器（16 KB 上限、60s GC）
   - 低资源 `demo/docker-compose.yml` 靶场（总内存上限 `< 500 MiB`）与 `scripts/smoke-test.sh`
 - [x] **Phase 3 Redis / MySQL 协议解析 + OpenSSL HTTPS 明文抓取**（待 Ubuntu 24.04 VM 实机验证）
-  - 内核态新增 8 个 OpenSSL uprobe/uretprobe（同时覆盖 `SSL_write/read` 与 OpenSSL 3.x `SSL_write_ex/read_ex`），采用 Syscall-Stack FD 关联并自动抑制密文重复上报
-  - 用户态新增 Redis RESP2/RESP3 基础解析器（支持 Pipelining、Key 前缀脱敏防泄露 Value）与 MySQL Wire 解析器（支持 `COM_QUERY`、`COM_STMT_PREPARE/EXECUTE`、ResultSet、SQL 指纹归一化与慢查询阈值标记）
-  - 新增 `internal/discovery` 自动扫描宿主机与容器内 `/proc/<pid>/root/.../libssl.so*`，按 `(dev, ino)` 去重挂载
+  - 内核态新增 OpenSSL uprobe/uretprobe（覆盖 `SSL_write/read`、OpenSSL 3.x `SSL_write_ex/read_ex`、握手抑制钩子 `SSL_do_handshake/accept/connect` 以及 `SSL_free` 清理），采用 Syscall-Stack FD 关联、`is_tls` 持续抑制与 `ssl_ptr` 回退隔离，避免密文误解析与并发 `fd=-1` 碰撞
+  - 用户态新增 Redis RESP2/RESP3 解析器（覆盖 `%`/`~`/`>`/`,`/`=`/`!` 与 `>16KB` 值流式排空、Key 脱敏及 `EVAL`/`CONFIG`/`ACL` 参数抑制）与 MySQL Wire 解析器（支持服务端握手 Greeting 跳过、`COM_QUERY`、`COM_STMT_PREPARE/EXECUTE`、ResultSet、SQL 注释/十六进制字面量剥离与 UTF-8 安全指纹归一化）
+  - 新增 `internal/discovery` 自动扫描宿主机与容器内 `/proc/<pid>/root/.../libssl.so*`（含 `aarch64-linux-gnu` 与带空格路径，过滤 `SHN_UNDEF` 符号），按 `(dev, ino)` 去重挂载
 - [x] **Phase 4 `bubbletea/v2` 四视图 TUI + Prometheus `/metrics` + 聚合引擎 + L3 压测脚本**（已验证无界面模式和指标导出，交互 TUI 与完整压测待测）
   - 新增 `internal/discovery/service.go`（cgroup v2/v1 容器短 ID 解析与服务名缓存）
   - 新增 `internal/aggregator`（HDR Histogram `1us..60s` 滚动窗口、拓扑有向边、基数上限 `2048` 折叠 `__overflow__`、慢查询与 Redis 热点 Key 统计）
-  - 新增 `internal/exporter`（独立 Prometheus Registry 暴露契约 7 项指标于 `:9090/metrics`）
+  - 新增 `internal/exporter`（独立 Prometheus Registry 暴露 `requests_total`、`request_duration_seconds`、`slow_queries_total`、`active_connections`、`ringbuf_dropped_total`、`map_full_drops_total`、`truncated_events_total`、`events_emitted_total`、`cardinality_overflow_total`、`active_incidents` 共 10 项指标于 `127.0.0.1:9090/metrics`）
   - 新增 `internal/tui`（`charm.land/bubbletea/v2` AltScreen 四视图仪表盘：`[1]` Overview RED、`[2]` Live Traffic、`[3]` Slow SQL/Hot Keys、`[4]` Topology，支持 `[p]` 暂停、`[s]` 排序、`[/]` 过滤）
   - 新增 `scripts/bench.sh`（支持完整 3 轮与低资源 `--quick` 压测模式）与 `docs/notes/benchmark-report-template.md`
 

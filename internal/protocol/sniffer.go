@@ -79,7 +79,30 @@ func isMySQLWire(data []byte) bool {
 		0x16, // COM_STMT_PREPARE
 		0x17: // COM_STMT_EXECUTE
 		return true
+	case 0x0a: // Server Initial Handshake Greeting (protocol_version = 10)
+		return isMySQLHandshakeGreeting(data, pktLen)
 	default:
 		return false
 	}
+}
+
+func isMySQLHandshakeGreeting(data []byte, pktLen int) bool {
+	if len(data) < 7 || pktLen < 4 || pktLen > 4096 {
+		return false
+	}
+	limit := 4 + pktLen
+	if limit > len(data) {
+		limit = len(data)
+	}
+	// Require a non-empty, printable ASCII, NUL-terminated server version string.
+	nul := bytes.IndexByte(data[5:limit], 0x00)
+	if nul <= 0 {
+		return false
+	}
+	for _, b := range data[5 : 5+nul] {
+		if b < 0x20 || b > 0x7e {
+			return false
+		}
+	}
+	return true
 }

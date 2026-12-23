@@ -54,3 +54,13 @@ func TestParseProcNetTCP_IPv6Mapped(t *testing.T) {
 		t.Fatalf("unexpected IPv6-mapped socket: %v:%d -> :%d", formatProcIP(s.SrcIP, true), s.SrcPort, s.DstPort)
 	}
 }
+
+func TestParseCgroupV2RelPath(t *testing.T) {
+	rel, ok := ParseCgroupV2RelPath("12:memory:/docker/abc\n0::/system.slice/nginx.service\n")
+	if !ok || rel != "/system.slice/nginx.service" {
+		t.Fatalf("got (%q, %v), want (/system.slice/nginx.service, true)", rel, ok)
+	}
+	if _, ok := ParseCgroupV2RelPath("12:memory:/docker/abc\n"); ok {
+		t.Fatalf("expected false when no cgroup v2 entry exists")
+	}
+}

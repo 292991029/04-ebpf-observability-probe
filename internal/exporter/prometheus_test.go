@@ -35,8 +35,8 @@ func TestExporter_ContractMetricsAndDeltas(t *testing.T) {
 		LatencyNs: 80_000_000,
 	}, aggregator.EndpointKey{Service: "mysql", Protocol: "MYSQL", Endpoint: "SELECT * FROM orders WHERE id = ?"})
 
-	exp.SyncKernelStats(ebpf.Stats{EventsEmitted: 100, RingbufDrops: 2, TLSSuppressed: 5}, 12, 1)
-	exp.SyncKernelStats(ebpf.Stats{EventsEmitted: 150, RingbufDrops: 2, TLSSuppressed: 9}, 10, 3)
+	exp.SyncKernelStats(ebpf.Stats{EventsEmitted: 100, RingbufDrops: 2, MapFullDrops: 1, TruncatedEvents: 4, TLSSuppressed: 5}, 12, 1)
+	exp.SyncKernelStats(ebpf.Stats{EventsEmitted: 150, RingbufDrops: 2, MapFullDrops: 3, TruncatedEvents: 7, TLSSuppressed: 9}, 10, 3)
 	exp.SetActiveIncidents(2)
 
 	rec := httptest.NewRecorder()
@@ -50,6 +50,8 @@ func TestExporter_ContractMetricsAndDeltas(t *testing.T) {
 		`ebpf_probe_slow_queries_total{protocol="MYSQL",service="mysql"} 1`,
 		`ebpf_probe_active_connections{protocol="tcp",tls="any"} 10`,
 		`ebpf_probe_ringbuf_dropped_total 2`,
+		`ebpf_probe_map_full_drops_total 3`,
+		`ebpf_probe_truncated_events_total 7`,
 		`ebpf_probe_events_emitted_total{type="all"} 150`,
 		`ebpf_probe_cardinality_overflow_total 3`,
 		`ebpf_probe_active_incidents 2`,

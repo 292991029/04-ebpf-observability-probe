@@ -100,7 +100,7 @@ func (p *Parser) FeedChunk(dir protocol.Direction, role ebpf.ConnRole, data []by
 
 	if isReq {
 		p.appendBounded(&p.reqBuf, data)
-		p.parseRequests(tsNs)
+		p.parseRequests(tsNs, truncated)
 		if len(p.readyTxns) == 0 {
 			return nil, nil
 		}
@@ -132,10 +132,43 @@ func (p *Parser) appendBounded(buf *[]byte, data []byte) {
 	*buf = append(*buf, data...)
 }
 
-func (p *Parser) parseRequests(tsNs uint64) {
+func (p *Parser) flushPendingZeroRow() {
+	// Complete a pending zero-row CLIENT_DEPRECATE_EOF ResultSet before processing
+	// the next seq==0 command on the same connection.
+	if p.phase == phaseRows && p.sawPostColEOF && len(p.pending) == 1 {
+		p.deprecateEOF = true
+		q := p.pending[0]
+		p.pending = p.pending[1:]
+		p.readyTxns = append(p.readyTxns, p.buildTxn(q, 0, false, p.postColEOFTs))
+		p.sawPostColEOF = false
+		p.postColEOFTs = 0
+		p.phase = phaseIdle
+	}
+}
+
+func (p *Parser) parseRequests(tsNs uint64, truncated bool) {
 	for {
 		pktLen, seq, payload, consumed, ok := readPacket(p.reqBuf)
 		if !ok {
+			// Recover partial COM_QUERY / COM_STMT_PREPARE truncated by kernel payload cap
+			// before readPacket's >16KB header-skip branch discards the header.
+			if truncated && len(p.reqBuf) >= mysqlHeaderLen+1 {
+				hdrSeq := p.reqBuf[3]
+				hdrCmd := p.reqBuf[mysqlHeaderLen]
+				if hdrSeq == 0 && (hdrCmd == cmdQuery || hdrCmd == cmdStmtPrepare) {
+					p.flushPendingZeroRow()
+					if p.phase != phaseIdle && len(p.pending) == 0 {
+						p.phase = phaseIdle
+						p.colsRemaining = 0
+						p.sawPostColEOF = false
+					}
+					p.skipPrepareDefs = 0
+					verb, fp := NormalizeSQL(string(p.reqBuf[mysqlHeaderLen+1:]))
+					p.enqueue(pendingQuery{cmd: hdrCmd, verb: verb, fingerprint: fp, tsNs: tsNs})
+					p.reqBuf = p.reqBuf[:0]
+					return
+				}
+			}
 			if consumed > 0 {
 				p.reqBuf = p.reqBuf[consumed:]
 				continue
@@ -147,17 +180,7 @@ func (p *Parser) parseRequests(tsNs uint64) {
 			continue
 		}
 
-		// Complete a pending zero-row CLIENT_DEPRECATE_EOF ResultSet before processing
-		// the next seq==0 command on the same connection.
-		if p.phase == phaseRows && p.sawPostColEOF && len(p.pending) == 1 {
-			p.deprecateEOF = true
-			q := p.pending[0]
-			p.pending = p.pending[1:]
-			p.readyTxns = append(p.readyTxns, p.buildTxn(q, 0, false, p.postColEOFTs))
-			p.sawPostColEOF = false
-			p.postColEOFTs = 0
-			p.phase = phaseIdle
-		}
+		p.flushPendingZeroRow()
 
 		// If previous response was truncated mid-resultset, resync on new seq==0 command.
 		if p.phase != phaseIdle && len(p.pending) == 0 {
@@ -224,6 +247,12 @@ func (p *Parser) parseResponses(tsNs uint64) []protocol.Transaction {
 		// Drain trailing param/column definition packets following COM_STMT_PREPARE_OK.
 		if p.skipPrepareDefs > 0 {
 			p.skipPrepareDefs--
+			continue
+		}
+
+		if p.phase == phaseIdle && len(p.pending) == 0 {
+			// Skip server Initial Handshake Greeting (0x0a), AuthSwitch (0xfe),
+			// AuthMoreData (0x01), and Auth OK/ERR packets prior to any command.
 			continue
 		}
 
@@ -355,8 +384,8 @@ func (p *Parser) parseResponses(tsNs uint64) []protocol.Transaction {
 				p.resetPhaseForNext()
 				continue
 			}
-			isTerminator := (marker == 0xFE && (pktLen < 9 || (p.deprecateEOF && pktLen <= 16))) ||
-				(marker == 0x00 && pktLen < 9 && !p.deprecateEOF)
+			// ResultSet rows terminate on EOF (0xFE), never on binary rows starting with 0x00.
+			isTerminator := marker == 0xFE && (pktLen < 9 || (p.deprecateEOF && pktLen <= 16))
 			if isTerminator {
 				if len(p.pending) > 0 {
 					q := p.pending[0]

@@ -48,3 +48,19 @@ func TestShardedReassembler_DeterministicAndParallel(t *testing.T) {
 		t.Fatalf("unexpected aggregated stats: %+v", st)
 	}
 }
+
+func TestShardedReassembler_GCShard(t *testing.T) {
+	sr := NewShardedReassembler(2)
+	evt := ebpf.Event{TsNs: 10, ConnSeq: 1, Tgid: 900, FD: 4, EventType: ebpf.EventConnOpen}
+	idx := sr.ShardFor(evt)
+	sr.ProcessShard(idx, evt)
+	if sr.Stats().ActiveConns != 1 {
+		t.Fatalf("expected 1 active conn before GCShard")
+	}
+	if evicted := sr.GCShard(idx, 10+DefaultIdleTimeoutNs+1, DefaultIdleTimeoutNs); evicted != 1 {
+		t.Fatalf("GCShard evicted = %d, want 1", evicted)
+	}
+	if sr.Stats().ActiveConns != 0 {
+		t.Fatalf("expected 0 active conns after GCShard")
+	}
+}

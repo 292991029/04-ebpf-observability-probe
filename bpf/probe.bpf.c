@@ -24,28 +24,28 @@ struct {
 } sock_to_conn_map SEC(".maps");
 
 struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 10240);
 	__type(key, __u64); /* pid_tgid */
 	__type(value, struct connect_args_t);
 } active_connect_map SEC(".maps");
 
 struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 10240);
 	__type(key, __u64); /* pid_tgid */
 	__type(value, __u64); /* new struct sock * */
 } active_accept_map SEC(".maps");
 
 struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 10240);
 	__type(key, __u64); /* pid_tgid */
 	__type(value, struct rw_args_t);
 } active_rw_args_map SEC(".maps");
 
 struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 10240);
 	__type(key, __u64); /* pid_tgid */
 	__type(value, struct ssl_args_t);
@@ -251,8 +251,10 @@ static __always_inline void emit_data_event(
 
 	__u32 cap = read_max_payload();
 	__u64 to_copy = actual_len;
+	int truncated = 0;
 	if (actual_len > cap) {
 		stat_inc_truncated();
+		truncated = 1;
 		to_copy = cap;
 	}
 	if (to_copy > MAX_PAYLOAD_SIZE)
@@ -302,6 +304,8 @@ static __always_inline void emit_data_event(
 
 				copied += chunk;
 			}
+			if (!truncated && args->iovcnt > MAX_IOVEC_COUNT && copied < to_copy)
+				stat_inc_truncated();
 		}
 	}
 
@@ -330,6 +334,7 @@ static __always_inline void emit_tls_event(
 	__u64 pid_tgid,
 	__u64 cgroup_id,
 	__s32 fd,
+	__u64 fallback_conn_seq,
 	const struct conn_info_t *info,
 	__u64 buf_ptr,
 	__u64 actual_len)
@@ -342,7 +347,7 @@ static __always_inline void emit_tls_event(
 	struct probe_event_t *evt = &buf->evt;
 	evt->ts_ns = bpf_ktime_get_ns();
 	evt->cgroup_id = cgroup_id;
-	evt->conn_seq = info ? info->conn_seq : 0;
+	evt->conn_seq = info ? info->conn_seq : fallback_conn_seq;
 	evt->tgid = (__u32)(pid_tgid >> 32);
 	evt->pid = (__u32)pid_tgid;
 	evt->fd = fd;

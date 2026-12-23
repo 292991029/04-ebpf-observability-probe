@@ -1,0 +1,42 @@
+name: Linux build and tests
+
+on:
+  push:
+    paths:
+      - '**/*.go'
+      - 'go.*'
+      - 'bpf/**'
+      - 'scripts/**'
+      - 'Makefile'
+      - '.github/workflows/linux-build.yml'
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm libbpf-dev linux-tools-generic
+          # The Ubuntu wrapper may expect an exact kernel version on hosted runners.
+          tool=$(find /usr/lib/linux-tools -name bpftool -type f | sort -V | tail -1)
+          test -x "$tool"
+          echo "$(dirname "$tool")" >> "$GITHUB_PATH"
+      - name: Build BPF objects and Linux binary
+        run: make build
+      - name: Run unprivileged checks
+        run: |
+          go vet ./...
+          go test -race ./...
+          make test-bench

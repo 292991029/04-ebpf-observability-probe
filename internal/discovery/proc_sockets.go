@@ -30,6 +30,18 @@ type ProcSocket struct {
 	DstPort uint16
 }
 
+// ParseCgroupV2RelPath extracts the cgroup v2 relative path from /proc/<pid>/cgroup
+// (the unified hierarchy entry starting with "0::").
+func ParseCgroupV2RelPath(content string) (string, bool) {
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "0::") {
+			return strings.TrimPrefix(line, "0::"), true
+		}
+	}
+	return "", false
+}
+
 // ParseSocketInode extracts the numeric inode from a /proc/<pid>/fd/<fd> symlink like "socket:[12345]".
 func ParseSocketInode(linkTarget string) (uint64, bool) {
 	if !strings.HasPrefix(linkTarget, "socket:[") || !strings.HasSuffix(linkTarget, "]") {

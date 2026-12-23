@@ -44,18 +44,23 @@ func ParseContainerIDFromCgroup(content string) string {
 	return ""
 }
 
+type cgroupCommKey struct {
+	cgroupID uint64
+	comm     string
+}
+
 // ServiceResolver resolves human-friendly service names for local processes/containers
 // and remote IP:port peers with thread-safe caching.
 type ServiceResolver struct {
-	mu          sync.RWMutex
-	byCgroup    map[uint64]string
-	byTgid      map[uint32]string
-	byEndpoint  map[string]string
+	mu         sync.RWMutex
+	byCgroup   map[cgroupCommKey]string
+	byTgid     map[uint32]string
+	byEndpoint map[string]string
 }
 
 func NewServiceResolver() *ServiceResolver {
 	return &ServiceResolver{
-		byCgroup:   make(map[uint64]string),
+		byCgroup:   make(map[cgroupCommKey]string),
 		byTgid:     make(map[uint32]string),
 		byEndpoint: make(map[string]string),
 	}
@@ -74,16 +79,10 @@ func (r *ServiceResolver) RegisterEndpoint(addrPort string, name string) {
 	r.mu.Unlock()
 }
 
-// ResolveProcess returns a service name for a local process, caching by cgroup_id and tgid.
+// ResolveProcess returns a service name for a local process, preferring byTgid and
+// keying shared-cgroup caches by (cgroup_id, comm) to avoid mislabeling sibling processes.
 func (r *ServiceResolver) ResolveProcess(cgroupID uint64, tgid uint32, comm string) string {
-	if cgroupID != 0 {
-		r.mu.RLock()
-		if name, ok := r.byCgroup[cgroupID]; ok {
-			r.mu.RUnlock()
-			return name
-		}
-		r.mu.RUnlock()
-	}
+	cleanComm := strings.TrimSpace(comm)
 	if tgid != 0 {
 		r.mu.RLock()
 		if name, ok := r.byTgid[tgid]; ok {
@@ -92,14 +91,23 @@ func (r *ServiceResolver) ResolveProcess(cgroupID uint64, tgid uint32, comm stri
 		}
 		r.mu.RUnlock()
 	}
+	cgKey := cgroupCommKey{cgroupID: cgroupID, comm: cleanComm}
+	if cgroupID != 0 {
+		r.mu.RLock()
+		if name, ok := r.byCgroup[cgKey]; ok {
+			r.mu.RUnlock()
+			return name
+		}
+		r.mu.RUnlock()
+	}
 
-	resolved := strings.TrimSpace(comm)
+	resolved := cleanComm
 	if resolved == "" {
 		resolved = fmt.Sprintf("pid-%d", tgid)
 	}
 	if cid := readContainerID(tgid); cid != "" {
-		if comm != "" {
-			resolved = comm + "@" + cid[:8]
+		if cleanComm != "" {
+			resolved = cleanComm + "@" + cid[:8]
 		} else {
 			resolved = cid
 		}
@@ -107,10 +115,10 @@ func (r *ServiceResolver) ResolveProcess(cgroupID uint64, tgid uint32, comm stri
 
 	r.mu.Lock()
 	if cgroupID != 0 {
-		if _, exists := r.byCgroup[cgroupID]; !exists && len(r.byCgroup) >= maxCgroupCache {
+		if _, exists := r.byCgroup[cgKey]; !exists && len(r.byCgroup) >= maxCgroupCache {
 			clear(r.byCgroup)
 		}
-		r.byCgroup[cgroupID] = resolved
+		r.byCgroup[cgKey] = resolved
 	}
 	if tgid != 0 {
 		if _, exists := r.byTgid[tgid]; !exists && len(r.byTgid) >= maxTgidCache {
@@ -121,6 +129,22 @@ func (r *ServiceResolver) ResolveProcess(cgroupID uint64, tgid uint32, comm stri
 	r.mu.Unlock()
 
 	return resolved
+}
+
+// ResolveClientPeer resolves a remote client source on RoleServer connections
+// without embedding ephemeral client source ports into EdgeKey.SrcService.
+func (r *ServiceResolver) ResolveClientPeer(ip netip.Addr) string {
+	if !ip.IsValid() {
+		return "unknown"
+	}
+	ipStr := ip.String()
+	r.mu.RLock()
+	name, ok := r.byEndpoint[ipStr]
+	r.mu.RUnlock()
+	if ok {
+		return name
+	}
+	return ipStr
 }
 
 // ResolvePeer returns a registered service name for an IP:port peer, falling back to formatted ip:port.

@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,6 +26,11 @@ import (
 	"github.com/mini-pixie/ebpf-observability-probe/internal/stream"
 	"github.com/mini-pixie/ebpf-observability-probe/internal/tui"
 )
+
+type kernelClock struct {
+	kernelNs uint64
+	wall     time.Time
+}
 
 type runtimeProvider struct {
 	agg        *aggregator.Aggregator
@@ -203,7 +209,7 @@ func main() {
 
 	seededConns := 0
 	if seedExisting {
-		existing := discovery.DiscoverExistingConns(uint32(filterPID), uint32(os.Getpid()))
+		existing := discovery.DiscoverExistingConns(uint32(filterPID), filterCgroupID, uint32(os.Getpid()))
 		seededConns = loader.SeedExistingConns(existing)
 	}
 
@@ -271,16 +277,26 @@ func main() {
 		}
 	})
 
+	var metricsWG sync.WaitGroup
+	var metricsErr error
 	if metricsAddr != "" {
+		metricsWG.Add(1)
 		go func() {
+			defer metricsWG.Done()
 			if mErr := exp.ListenAndServe(ctx, metricsAddr); mErr != nil {
 				slog.Error("prometheus exporter stopped with error", "addr", metricsAddr, "err", mErr)
+				if ctx.Err() == nil {
+					metricsErr = mErr
+					stop()
+				}
 			}
 		}()
 	}
 
 	eventsCh := make(chan ebpf.Event, 4096)
 	readerErrCh := startReader(ctx, stop, loader.Run, eventsCh)
+	var lastKernelClock atomic.Pointer[kernelClock]
+	idleTimeoutNs := uint64(idleTimeout.Nanoseconds())
 
 	// Periodically sync kernel probe_stats -> Prometheus & TUI health header.
 	var statsWG sync.WaitGroup
@@ -290,6 +306,7 @@ func main() {
 		defer statsWG.Done()
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
+		var gcTick uint64
 		// Start at the next whole second and skip a partial first window.
 		nextEnd := time.Now().Truncate(time.Second).Add(time.Second).Add(window)
 		for {
@@ -298,6 +315,14 @@ func main() {
 				return
 			case <-ticker.C:
 				now := time.Now()
+				gcTick++
+				if mode == "l7" && gcTick%10 == 0 {
+					if cur := lastKernelClock.Load(); cur != nil {
+						if elapsed := now.Sub(cur.wall); elapsed >= 0 {
+							reasm.GC(cur.kernelNs+uint64(elapsed.Nanoseconds()), idleTimeoutNs)
+						}
+					}
+				}
 				st, sErr := loader.ReadStats()
 				if sErr != nil {
 					agg.Expire(now)
@@ -350,7 +375,6 @@ func main() {
 
 	var workersWG sync.WaitGroup
 	var printMu sync.Mutex
-	idleTimeoutNs := uint64(idleTimeout.Nanoseconds())
 	for shardIdx := 0; shardIdx < numShards; shardIdx++ {
 		workersWG.Add(1)
 		go func(idx int, ch <-chan ebpf.Event) {
@@ -365,7 +389,7 @@ func main() {
 
 				txns := reasm.ProcessShard(idx, evt)
 				if localEvents%1024 == 0 && lastTsNs > 0 {
-					reasm.GC(lastTsNs, idleTimeoutNs)
+					reasm.GCShard(idx, lastTsNs, idleTimeoutNs)
 				}
 
 				now := time.Now()
@@ -379,10 +403,14 @@ func main() {
 					}
 
 					localSvc := resolver.ResolveProcess(tx.CgroupID, tx.Tgid, tx.Comm)
-					peerSvc := resolver.ResolvePeer(tx.Tuple.DstIP, tx.Tuple.DstPort)
-					srcSvc, dstSvc := peerSvc, localSvc
+					var srcSvc, dstSvc string
 					if tx.Tuple.Role == ebpf.RoleClient {
+						peerSvc := resolver.ResolvePeer(tx.Tuple.DstIP, tx.Tuple.DstPort)
 						srcSvc, dstSvc = localSvc, peerSvc
+					} else {
+						// Avoid embedding ephemeral client source ports into EdgeKey.SrcService.
+						peerSvc := resolver.ResolveClientPeer(tx.Tuple.DstIP)
+						srcSvc, dstSvc = peerSvc, localSvc
 					}
 
 					key := agg.Record(tx, srcSvc, dstSvc, now)
@@ -456,6 +484,13 @@ func main() {
 				continue
 			}
 
+			if evt.TsNs > 0 {
+				cur := lastKernelClock.Load()
+				if cur == nil || (evt.TsNs > cur.kernelNs && evt.TsNs-cur.kernelNs >= uint64(time.Second)) {
+					lastKernelClock.Store(&kernelClock{kernelNs: evt.TsNs, wall: time.Now()})
+				}
+			}
+
 			shardChs[reasm.ShardFor(evt)] <- evt
 		}
 	}()
@@ -481,11 +516,12 @@ func main() {
 		<-ctx.Done()
 	}
 
-	// Wait for consumer/workers/stats goroutines before reading final stats & closing links.
+	// Wait for consumer/workers/stats/metrics goroutines before reading final stats & closing links.
 	readerErr := <-readerErrCh
 	consumerWG.Wait()
 	workersWG.Wait()
 	statsWG.Wait()
+	metricsWG.Wait()
 	if snapshots != nil {
 		if closeErr := snapshots.Close(); snapshotErr == nil {
 			snapshotErr = closeErr
@@ -517,6 +553,10 @@ func main() {
 	}
 	if snapshotErr != nil {
 		slog.Error("could not save completed diagnostic windows", "err", snapshotErr)
+		os.Exit(1)
+	}
+	if metricsErr != nil {
+		slog.Error("prometheus exporter failed", "err", metricsErr)
 		os.Exit(1)
 	}
 	if readerErr != nil {

@@ -1,6 +1,6 @@
 # 02 - 系统架构与协议规范（System Architecture & Protocol Spec）
 
-> **关联文档**：决策背景与证据见 [01-pre-research-report.md](file:///d:/agy%20develop/04-ebpf-observability-probe/docs/01-pre-research-report.md)；目录、编码与测试规范见 [03-engineering-standards.md](file:///d:/agy%20develop/04-ebpf-observability-probe/docs/03-engineering-standards.md)。  
+> **关联文档**：决策背景与证据见 [01-pre-research-report.md](01-pre-research-report.md)；目录、编码与测试规范见 [03-engineering-standards.md](03-engineering-standards.md)。
 > **状态**：MVP 架构基线 v1.0（C `libbpf` CO-RE + Go `cilium/ebpf` + TUI + Prometheus）
 
 ---

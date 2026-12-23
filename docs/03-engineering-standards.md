@@ -1,6 +1,6 @@
 # 03 - 工程开发与验收规范（Engineering & Acceptance Standards）
 
-> **关联文档**：技术选型与风险分析见 [01-pre-research-report.md](file:///d:/agy%20develop/04-ebpf-observability-probe/docs/01-pre-research-report.md)；共享 ABI、Map 与协议规范见 [02-system-architecture-spec.md](file:///d:/agy%20develop/04-ebpf-observability-probe/docs/02-system-architecture-spec.md)。
+> **关联文档**：技术选型与风险分析见 [01-pre-research-report.md](01-pre-research-report.md)；共享 ABI、Map 与协议规范见 [02-system-architecture-spec.md](02-system-architecture-spec.md)。
 
 ---
 

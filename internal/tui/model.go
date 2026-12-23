@@ -3,14 +3,19 @@ package tui
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/mini-pixie/ebpf-observability-probe/internal/aggregator"
 )
+
+var reANSI = regexp.MustCompile("\x1b(?:\\[[0-9;?]*[ -/]*[@-~]|\\][^\\x07\\x1b]*(?:\\x07|\x1b\\\\))")
 
 const refreshInterval = 250 * time.Millisecond
 
@@ -121,14 +126,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "esc", "enter":
 				m.searching = false
 			case "backspace":
-				if len(m.filter) > 0 {
-					m.filter = m.filter[:len(m.filter)-1]
+				if runes := []rune(m.filter); len(runes) > 0 {
+					m.filter = string(runes[:len(runes)-1])
 				}
 			case "ctrl+c":
 				return m, tea.Quit
 			default:
-				if len(key) == 1 {
-					m.filter += key
+				if utf8.RuneCountInString(key) == 1 {
+					r, _ := utf8.DecodeRuneInString(key)
+					if unicode.IsPrint(r) {
+						m.filter += key
+					}
 				}
 			}
 			return m, nil
@@ -173,7 +181,7 @@ func (m Model) View() tea.View {
 	line := strings.Repeat("-", 94)
 	fmt.Fprintf(&b, "+%s+\n", line)
 	fmt.Fprintf(&b, "| mini-pixie | %s | TLS: %s | Conns: %d | Drop: %d | Alerts: %d | Sort: %s%s\n",
-		fallback(m.health.KernelInfo, "Linux eBPF"),
+		fallback(sanitizeText(m.health.KernelInfo), "Linux eBPF"),
 		tlsStatus,
 		m.health.ActiveConns,
 		m.health.RingbufDrops,
@@ -204,7 +212,7 @@ func (m Model) View() tea.View {
 		if m.searching {
 			cursor = "_"
 		}
-		fmt.Fprintf(&b, "| Filter: %s%s\n", m.filter, cursor)
+		fmt.Fprintf(&b, "| Filter: %s%s\n", sanitizeText(m.filter), cursor)
 		fmt.Fprintf(&b, "+%s+\n", line)
 	}
 
@@ -331,16 +339,17 @@ func (m Model) renderSlowHot(b *strings.Builder) {
 		fmt.Fprintln(b, "| (no slow SQL or MySQL errors)")
 	}
 
-	fmt.Fprintf(b, "| -- Redis Hot Keys (%d) --\n", len(m.snap.HotKeys))
-	hot := make([]aggregator.HotKeyStat, len(m.snap.HotKeys))
-	copy(hot, m.snap.HotKeys)
+	hot := make([]aggregator.HotKeyStat, 0, len(m.snap.HotKeys))
+	for _, hk := range m.snap.HotKeys {
+		if m.matchesFilter(hk.Service, hk.Endpoint) {
+			hot = append(hot, hk)
+		}
+	}
+	fmt.Fprintf(b, "| -- Redis Hot Keys (%d) --\n", len(hot))
 	sort.Slice(hot, func(i, j int) bool { return hot[i].Count > hot[j].Count })
 	for i, hk := range hot {
 		if i >= 6 {
 			break
-		}
-		if !m.matchesFilter(hk.Service, hk.Endpoint) {
-			continue
 		}
 		fmt.Fprintf(b, "| %-16s %-44s count=%-6d qps=%.1f\n",
 			truncate(hk.Service, 16),
@@ -390,14 +399,33 @@ func Run(ctx context.Context, provider SnapshotProvider) error {
 	return err
 }
 
+func sanitizeText(s string) string {
+	s = reANSI.ReplaceAllString(s, "")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == '\x1b' || unicode.IsControl(r) {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 func truncate(s string, maxLen int) string {
-	if len(s) <= maxLen {
+	s = sanitizeText(s)
+	runes := []rune(s)
+	if len(runes) <= maxLen {
 		return s
 	}
-	if maxLen <= 3 {
-		return s[:maxLen]
+	if maxLen <= 0 {
+		return ""
 	}
-	return s[:maxLen-3] + "..."
+	if maxLen <= 3 {
+		return string(runes[:maxLen])
+	}
+	return string(runes[:maxLen-3]) + "..."
 }
 
 func fallback(s, def string) string {

@@ -27,11 +27,13 @@ type Exporter struct {
 	requestsTotal       *prometheus.CounterVec
 	requestDuration     *prometheus.HistogramVec
 	slowQueriesTotal    *prometheus.CounterVec
-	activeConns         *prometheus.GaugeVec
-	ringbufDroppedTotal prometheus.Counter
-	eventsEmittedTotal  *prometheus.CounterVec
-	cardOverflowTotal   prometheus.Counter
-	activeIncidents     prometheus.Gauge
+	activeConns          *prometheus.GaugeVec
+	ringbufDroppedTotal  prometheus.Counter
+	mapFullDropsTotal    prometheus.Counter
+	truncatedEventsTotal prometheus.Counter
+	eventsEmittedTotal   *prometheus.CounterVec
+	cardOverflowTotal    prometheus.Counter
+	activeIncidents      prometheus.Gauge
 
 	mu             sync.Mutex
 	lastKernel     ebpf.Stats
@@ -65,6 +67,14 @@ func New() *Exporter {
 			Name: "ebpf_probe_ringbuf_dropped_total",
 			Help: "Total events dropped by kernel BPF RingBuffer.",
 		}),
+		mapFullDropsTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "ebpf_probe_map_full_drops_total",
+			Help: "Total events dropped because a BPF map update failed or was full.",
+		}),
+		truncatedEventsTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "ebpf_probe_truncated_events_total",
+			Help: "Total payload events truncated by max payload or iovec limits.",
+		}),
 		eventsEmittedTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "ebpf_probe_events_emitted_total",
 			Help: "Total kernel eBPF events emitted.",
@@ -85,6 +95,8 @@ func New() *Exporter {
 		e.slowQueriesTotal,
 		e.activeConns,
 		e.ringbufDroppedTotal,
+		e.mapFullDropsTotal,
+		e.truncatedEventsTotal,
 		e.eventsEmittedTotal,
 		e.cardOverflowTotal,
 		e.activeIncidents,
@@ -125,6 +137,16 @@ func (e *Exporter) SyncKernelStats(st ebpf.Stats, activeConns int, cardinalityOv
 	if st.RingbufDrops >= e.lastKernel.RingbufDrops {
 		if d := st.RingbufDrops - e.lastKernel.RingbufDrops; d > 0 {
 			e.ringbufDroppedTotal.Add(float64(d))
+		}
+	}
+	if st.MapFullDrops >= e.lastKernel.MapFullDrops {
+		if d := st.MapFullDrops - e.lastKernel.MapFullDrops; d > 0 {
+			e.mapFullDropsTotal.Add(float64(d))
+		}
+	}
+	if st.TruncatedEvents >= e.lastKernel.TruncatedEvents {
+		if d := st.TruncatedEvents - e.lastKernel.TruncatedEvents; d > 0 {
+			e.truncatedEventsTotal.Add(float64(d))
 		}
 	}
 	if st.EventsEmitted >= e.lastKernel.EventsEmitted {
@@ -210,8 +232,9 @@ func (e *Exporter) ListenAndServe(ctx context.Context, addr string) error {
 	case <-ctx.Done():
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(shutCtx)
-		return nil
+		shutErr := srv.Shutdown(shutCtx)
+		<-errCh
+		return shutErr
 	case err := <-errCh:
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil

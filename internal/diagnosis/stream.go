@@ -15,6 +15,12 @@ type OnlineStatus struct {
 	Headline        string
 }
 
+// MaxOnlineHistory bounds Events and Quality ring retention for live streaming.
+const MaxOnlineHistory = 1024
+
+// MaxOnlineEdges bounds companion edge baseline tracking for live streaming.
+const MaxOnlineEdges = 2048
+
 // StreamAnalyzer wraps the incremental analyzer for real-time window ingestion.
 type StreamAnalyzer struct {
 	mu sync.RWMutex
@@ -24,8 +30,11 @@ type StreamAnalyzer struct {
 func NewStreamAnalyzer() *StreamAnalyzer {
 	return &StreamAnalyzer{
 		a: analyzer{
-			routes: make(map[Route]*track),
-			edges:  make(map[Link]*reference),
+			routes:     make(map[Route]*track),
+			edges:      make(map[Link]*reference),
+			eventCap:   MaxOnlineHistory,
+			qualityCap: MaxOnlineHistory,
+			edgeCap:    MaxOnlineEdges,
 		},
 	}
 }
@@ -56,10 +65,41 @@ func (s *StreamAnalyzer) Status() OnlineStatus {
 	}
 
 	if n := len(s.a.report.Events); n > 0 {
-		ev := s.a.report.Events[n-1]
-		st.LatestEvent = &ev
+		latest := s.a.report.Events[n-1]
+		st.LatestEvent = &latest
 		if st.ActiveIncidents > 0 {
-			st.Headline = fmt.Sprintf("%s %s (%s): %s", ev.Route.Service, ev.Route.Endpoint, ev.State, ev.Evidence)
+			// Prefer the newest alert from an endpoint that is still active
+			// rather than a later recovery event from a different endpoint.
+			found := false
+			for i := n - 1; i >= 0; i-- {
+				ev := s.a.report.Events[i]
+				if ev.State == "确认异常" {
+					if tr := s.a.routes[ev.Route]; tr != nil && tr.summary.Active {
+						st.Headline = fmt.Sprintf("%s %s (%s): %s", ev.Route.Service, ev.Route.Endpoint, ev.State, ev.Evidence)
+						found = true
+						break
+					}
+				}
+			}
+			if !found {
+				for _, tr := range s.a.routes {
+					if tr.summary.Active {
+						st.Headline = fmt.Sprintf("%s %s (异常持续): %s", tr.summary.Route.Service, tr.summary.Route.Endpoint, tr.summary.Last.Reason)
+						found = true
+						break
+					}
+				}
+			}
+			if !found {
+				st.Headline = fmt.Sprintf("%s %s (%s): %s", latest.Route.Service, latest.Route.Endpoint, latest.State, latest.Evidence)
+			}
+		}
+	} else if st.ActiveIncidents > 0 {
+		for _, tr := range s.a.routes {
+			if tr.summary.Active {
+				st.Headline = fmt.Sprintf("%s %s (异常持续): %s", tr.summary.Route.Service, tr.summary.Route.Endpoint, tr.summary.Last.Reason)
+				break
+			}
 		}
 	}
 	return st

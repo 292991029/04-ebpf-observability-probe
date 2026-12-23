@@ -199,3 +199,33 @@ func TestAggregator_HotKeysExpireAndCompletedWindow(t *testing.T) {
 		}
 	}
 }
+
+func TestAggregator_ExpireEvictsIdleEdges(t *testing.T) {
+	a := New(WithWindowSeconds(5))
+	base := time.Unix(4000, 0)
+
+	// Record many distinct edges (simulating churned peers).
+	for i := 0; i < 800; i++ {
+		a.Record(protocol.Transaction{
+			Protocol: protocol.ProtoHTTP1, Endpoint: "/ok", LatencyNs: 100_000,
+		}, "10.0.0."+strconv.Itoa(i), "api", base)
+	}
+	if len(a.edges) != 800 {
+		t.Fatalf("expected 800 edges, got %d", len(a.edges))
+	}
+
+	// Once past window and near capacity (800 >= 1024*3/4), Expire evicts idle edges.
+	a.Expire(base.Add(10 * time.Second))
+	if len(a.edges) != 0 {
+		t.Fatalf("expected idle edges evicted near cap, got %d", len(a.edges))
+	}
+
+	// A single edge is evicted after edgeIdleTTL even below capacity threshold.
+	a.Record(protocol.Transaction{
+		Protocol: protocol.ProtoHTTP1, Endpoint: "/ok", LatencyNs: 100_000,
+	}, "10.0.0.1", "api", base)
+	a.Expire(base.Add(time.Duration(edgeIdleTTL+5) * time.Second))
+	if len(a.edges) != 0 {
+		t.Fatalf("expected idle edge evicted after TTL, got %d", len(a.edges))
+	}
+}

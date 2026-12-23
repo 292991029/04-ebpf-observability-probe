@@ -58,3 +58,23 @@ func TestServiceResolver_CacheBounds(t *testing.T) {
 		t.Fatalf("byCgroup exceeded bound: %d > %d", len(r.byCgroup), maxCgroupCache)
 	}
 }
+
+func TestServiceResolver_SharedCgroupDistinctCommAndClientPeer(t *testing.T) {
+	r := NewServiceResolver()
+	a := r.ResolveProcess(99, 1001, "nginx")
+	b := r.ResolveProcess(99, 1002, "python3")
+	if a == b || a != "nginx" || b != "python3" {
+		t.Fatalf("shared cgroup mislabeled sibling processes: a=%q b=%q", a, b)
+	}
+
+	r.RegisterEndpoint("10.0.0.8", "gateway")
+	if got := r.ResolveClientPeer(netip.MustParseAddr("10.0.0.8")); got != "gateway" {
+		t.Fatalf("registered client IP = %q, want gateway", got)
+	}
+	if got := r.ResolveClientPeer(netip.MustParseAddr("10.0.0.42")); got != "10.0.0.42" {
+		t.Fatalf("unregistered client IP = %q, want bare IP 10.0.0.42", got)
+	}
+	if got := r.ResolveClientPeer(netip.Addr{}); got != "unknown" {
+		t.Fatalf("invalid client IP = %q, want unknown", got)
+	}
+}

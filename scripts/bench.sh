@@ -42,17 +42,29 @@ BENCH_DIR="$(mktemp -d)"
 sudo -n "${BIN}" --headless --redact-logs --metrics-addr 127.0.0.1:9090 >"$BENCH_DIR/probe.log" 2>&1 &
 WRAP_PID=$!
 
+PROBE_PID=""
 cleanup() {
-  # sudo forwards TERM to its command.
+  # Signal the probe PID directly in case sudo wrapper exits or delays forwarding.
+  if [[ -n "${PROBE_PID:-}" && -d "/proc/$PROBE_PID" ]]; then
+    sudo -n kill -TERM "$PROBE_PID" 2>/dev/null || kill -TERM "$PROBE_PID" 2>/dev/null || true
+  fi
   if [[ -d "/proc/$WRAP_PID" ]]; then
     kill -TERM "$WRAP_PID" 2>/dev/null || sudo -n kill -TERM "$WRAP_PID" 2>/dev/null || true
   fi
   wait "${WRAP_PID}" 2>/dev/null || true
+  if [[ -n "${PROBE_PID:-}" && -d "/proc/$PROBE_PID" ]]; then
+    for ((i=0; i<30; i++)); do
+      [[ -d "/proc/$PROBE_PID" ]] || break
+      sleep 0.1
+    done
+    if [[ -d "/proc/$PROBE_PID" ]]; then
+      sudo -n kill -KILL "$PROBE_PID" 2>/dev/null || true
+    fi
+  fi
   rm -f -- "$BENCH_DIR/wrk.out" "$BENCH_DIR/probe.log"
   rmdir -- "$BENCH_DIR"
 }
 trap cleanup EXIT
-PROBE_PID=""
 for ((attempt=0; attempt<100; attempt++)); do
   [[ -d "/proc/$WRAP_PID" ]] || break
   if [[ -f "$BENCH_DIR/probe.log" ]]; then

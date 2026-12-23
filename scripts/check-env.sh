@@ -58,9 +58,9 @@ fi
 # 7. Keep in sync with go.mod and cilium/ebpf.
 if command -v go >/dev/null 2>&1; then
   GOVER="$(go version | awk '{print $3}' | sed 's/^go//')"
-  GMAJOR="$(echo "$GOVER" | cut -d. -f1)"
-  GMINOR="$(echo "$GOVER" | cut -d. -f2)"
-  if (( GMAJOR > 1 || (GMAJOR == 1 && GMINOR >= 25) )); then
+  GMAJOR="$(echo "$GOVER" | sed -E 's/^([0-9]+).*/\1/')"
+  GMINOR="$(echo "$GOVER" | sed -E 's/^[0-9]+\.([0-9]+).*/\1/')"
+  if [[ "$GMAJOR" =~ ^[0-9]+$ && "$GMINOR" =~ ^[0-9]+$ ]] && (( GMAJOR > 1 || (GMAJOR == 1 && GMINOR >= 25) )); then
     ok "Go version: ${GOVER} (>= 1.25)"
   else
     fail "Go version: ${GOVER} (cilium/ebpf v0.22.0 requires >= 1.25)"

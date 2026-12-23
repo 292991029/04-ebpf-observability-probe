@@ -22,8 +22,10 @@ $(VMLINUX_H):
 		mv "$$tmp" "$(VMLINUX_H)"
 	@echo "Generated $(VMLINUX_H)"
 
+GOARCH ?= $(shell go env GOARCH)
+
 generate: $(VMLINUX_H)
-	go generate ./internal/ebpf/...
+	cd internal/ebpf && go run github.com/cilium/ebpf/cmd/bpf2go -go-package ebpf -cc clang -cflags "-O2 -g -Wall -Werror" -target $(GOARCH) probe ../../bpf/probe.bpf.c -- -I../../bpf/headers
 
 build: generate
 	@mkdir -p bin

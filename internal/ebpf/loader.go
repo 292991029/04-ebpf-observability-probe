@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"sync"
 	"time"
@@ -59,7 +60,7 @@ func NewLoader(cfg Config, opts ...LoaderOption) (*Loader, error) {
 	}
 
 	if err := rlimit.RemoveMemlock(); err != nil {
-		return nil, fmt.Errorf("remove memlock rlimit: %w", err)
+		slog.Warn("failed to remove memlock rlimit; continuing (kernels >= 5.11 use cgroup memcg accounting)", "err", err)
 	}
 
 	l := &Loader{}
@@ -169,37 +170,63 @@ func NewLoader(cfg Config, opts ...LoaderOption) (*Loader, error) {
 		for _, lib := range lo.openSSLLibs {
 			ex, err := link.OpenExecutable(lib.Path)
 			if err != nil {
+				slog.Warn("failed to open OpenSSL library; skipping", "lib", lib.Path, "err", err)
 				continue
 			}
-			attachedAny := false
+			attachedDataProbe := false
 			for _, sym := range lib.Symbols {
+				if sym == "SSL_free" {
+					lnk, err := ex.Uprobe(sym, l.objs.UpSslFree, nil)
+					if err != nil {
+						slog.Warn("failed to attach OpenSSL uprobe; skipping symbol", "lib", lib.Path, "symbol", sym, "err", err)
+						continue
+					}
+					l.links = append(l.links, lnk)
+					continue
+				}
+
 				var enterProg, exitProg *ciliumebpf.Program
+				isDataProbe := false
 				switch sym {
 				case "SSL_write":
 					enterProg, exitProg = l.objs.UpSslWrite, l.objs.UrpSslWrite
+					isDataProbe = true
 				case "SSL_write_ex":
 					enterProg, exitProg = l.objs.UpSslWriteEx, l.objs.UrpSslWriteEx
+					isDataProbe = true
 				case "SSL_read":
 					enterProg, exitProg = l.objs.UpSslRead, l.objs.UrpSslRead
+					isDataProbe = true
 				case "SSL_read_ex":
 					enterProg, exitProg = l.objs.UpSslReadEx, l.objs.UrpSslReadEx
+					isDataProbe = true
+				case "SSL_do_handshake":
+					enterProg, exitProg = l.objs.UpSslDoHandshake, l.objs.UrpSslDoHandshake
+				case "SSL_accept":
+					enterProg, exitProg = l.objs.UpSslAccept, l.objs.UrpSslAccept
+				case "SSL_connect":
+					enterProg, exitProg = l.objs.UpSslConnect, l.objs.UrpSslConnect
 				default:
 					continue
 				}
 
-				if err := attach("uprobe/"+sym+"@"+lib.Path, func() (link.Link, error) {
-					return ex.Uprobe(sym, enterProg, nil)
-				}); err != nil {
-					return nil, err
+				enterLink, err := ex.Uprobe(sym, enterProg, nil)
+				if err != nil {
+					slog.Warn("failed to attach OpenSSL uprobe; skipping symbol", "lib", lib.Path, "symbol", sym, "err", err)
+					continue
 				}
-				if err := attach("uretprobe/"+sym+"@"+lib.Path, func() (link.Link, error) {
-					return ex.Uretprobe(sym, exitProg, nil)
-				}); err != nil {
-					return nil, err
+				exitLink, err := ex.Uretprobe(sym, exitProg, nil)
+				if err != nil {
+					_ = enterLink.Close()
+					slog.Warn("failed to attach OpenSSL uretprobe; skipping symbol", "lib", lib.Path, "symbol", sym, "err", err)
+					continue
 				}
-				attachedAny = true
+				l.links = append(l.links, enterLink, exitLink)
+				if isDataProbe {
+					attachedDataProbe = true
+				}
 			}
-			if attachedAny {
+			if attachedDataProbe {
 				l.attachedTLSPaths = append(l.attachedTLSPaths, lib.Path)
 			}
 		}

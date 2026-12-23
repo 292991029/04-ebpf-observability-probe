@@ -12,7 +12,9 @@ import (
 
 const (
 	DefaultIdleTimeoutNs = uint64(60_000_000_000) // 60s
+	DefaultMaxConns      = 16384
 	maxSniffAttempts     = 3
+	evictSampleLimit     = 64
 )
 
 type ConnKey struct {
@@ -34,6 +36,7 @@ type connState struct {
 	cgroupID      uint64
 	lastTsNs      uint64
 	proto         protocol.Protocol
+	isTLS         bool
 	sniffAttempts int
 	lockedUnknown bool
 	parser        protocol.Parser
@@ -44,6 +47,7 @@ type Reassembler struct {
 	conns              map[ConnKey]*connState
 	stats              Stats
 	slowSQLThresholdNs uint64
+	maxConns           int
 }
 
 type Option func(*Reassembler)
@@ -56,10 +60,19 @@ func WithSlowSQLThreshold(d time.Duration) Option {
 	}
 }
 
+func WithMaxConns(n int) Option {
+	return func(r *Reassembler) {
+		if n > 0 {
+			r.maxConns = n
+		}
+	}
+}
+
 func NewReassembler(opts ...Option) *Reassembler {
 	r := &Reassembler{
 		conns:              make(map[ConnKey]*connState),
 		slowSQLThresholdNs: mysql.DefaultSlowThresholdNs,
+		maxConns:           DefaultMaxConns,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -85,6 +98,9 @@ func (r *Reassembler) Process(evt ebpf.Event) []protocol.Transaction {
 
 	switch evt.EventType {
 	case ebpf.EventConnOpen:
+		if _, exists := r.conns[key]; !exists && r.maxConns > 0 && len(r.conns) >= r.maxConns {
+			r.evictOne()
+		}
 		r.conns[key] = &connState{
 			tuple:    evt.Tuple,
 			comm:     evt.Comm,
@@ -103,6 +119,23 @@ func (r *Reassembler) Process(evt ebpf.Event) []protocol.Transaction {
 		}
 		st := r.getOrCreate(key, evt)
 		st.lastTsNs = evt.TsNs
+		if evt.Tuple.Role != ebpf.RoleUnknown && st.tuple.Role == ebpf.RoleUnknown {
+			st.tuple = evt.Tuple
+		}
+
+		// Transitioning from pre-TLS handshake ciphertext into OpenSSL plaintext
+		// events must unlock the stream so HTTPS traffic is never permanently dropped.
+		isTLSEvt := evt.EventType == ebpf.EventTLSTX || evt.EventType == ebpf.EventTLSRX
+		if isTLSEvt && !st.isTLS {
+			st.isTLS = true
+			if st.proto == protocol.ProtoUnknown {
+				if st.lockedUnknown && r.stats.UnknownConns > 0 {
+					r.stats.UnknownConns--
+				}
+				st.lockedUnknown = false
+				st.sniffAttempts = 0
+			}
+		}
 		if st.lockedUnknown {
 			return nil
 		}
@@ -169,7 +202,7 @@ func (r *Reassembler) Process(evt ebpf.Event) []protocol.Transaction {
 			txns[i].CgroupID = st.cgroupID
 			txns[i].ConnSeq = key.ConnSeq
 			txns[i].Tuple = st.tuple
-			txns[i].IsTLS = evt.IsTLS
+			txns[i].IsTLS = evt.IsTLS || st.isTLS
 		}
 		r.stats.ParsedTxns += uint64(len(txns))
 		return txns
@@ -194,9 +227,31 @@ func (r *Reassembler) GC(nowNs uint64, idleTimeoutNs uint64) int {
 	return evicted
 }
 
+func (r *Reassembler) evictOne() {
+	var oldestKey ConnKey
+	var oldestTs uint64
+	seen := 0
+	for k, st := range r.conns {
+		if seen == 0 || st.lastTsNs < oldestTs {
+			oldestKey = k
+			oldestTs = st.lastTsNs
+		}
+		seen++
+		if seen >= evictSampleLimit {
+			break
+		}
+	}
+	if seen > 0 {
+		delete(r.conns, oldestKey)
+	}
+}
+
 func (r *Reassembler) getOrCreate(key ConnKey, evt ebpf.Event) *connState {
 	if st, ok := r.conns[key]; ok {
 		return st
+	}
+	if r.maxConns > 0 && len(r.conns) >= r.maxConns {
+		r.evictOne()
 	}
 	st := &connState{
 		tuple:    evt.Tuple,

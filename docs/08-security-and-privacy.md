@@ -31,7 +31,7 @@ eBPF 可观测性探针能够旁路捕获宿主机与容器内的网络四元组
 | :--- | :--- | :--- |
 | 加载 eBPF 程序、RingBuffer 与 Maps | `CAP_BPF` | 核心必需 |
 | 挂载 `kprobe` / `kretprobe` / `tracepoint` / `uprobe` | `CAP_PERFMON` | 核心必需（旧内核可能退化要求 `CAP_SYS_ADMIN`） |
-| 解除 `RLIMIT_MEMLOCK`（`rlimit.RemoveMemlock()`） | `CAP_SYS_RESOURCE`（或将 `LimitMEMLOCK=infinity`） | 若 systemd 配置 `LimitMEMLOCK=infinity` 可免除此项 |
+| 解除 `RLIMIT_MEMLOCK`（`rlimit.RemoveMemlock()`） | `CAP_SYS_RESOURCE`（或将 `LimitMEMLOCK=infinity`） | 内核 `>= 5.11` 下失败仅记录 Warning 并继续运行，配合 `setcap` / `LimitMEMLOCK=infinity` 可免除此项 |
 | 启动扫描其他进程 `/proc/<pid>/fd`（`--seed-existing=true`）与跨容器读取 `/proc/<pid>/root/.../libssl.so*` | `CAP_SYS_PTRACE`、`CAP_DAC_READ_SEARCH` | 可按需开启；若仅通过 `--pid` 观测同用户进程且关闭 `--seed-existing` / `--enable-tls` 则无需授予 |
 
 ### 2.1 `setcap` 示例
@@ -76,11 +76,11 @@ WantedBy=multi-user.target
 
 | 数据类别 | 处理方式 | 是否进入指标 / 快照 / 日志 |
 | :--- | :--- | :--- |
-| HTTP 请求/响应 Body、`Authorization`、`Cookie`、Query 参数 | 解析器直接丢弃，不保存 | **否** |
-| Redis `SET` 等命令的 Value | `parseRESPArray` 仅保留命令名与首个 Key 参数 | **否** |
-| MySQL SQL 中的字符串/数字字面量、`IN (...)` 列表 | `NormalizeSQL` 替换为 `?` / `IN (?)` | **否** |
+| HTTP 请求/响应 Body、`Authorization`、`Cookie`、Query 参数（含 `RawTarget`） | 解析器剥离 `?`/`#` 并丢弃 Body，不保存 | **否** |
+| Redis `SET` 等命令的 Value 与 `EVAL`/`CONFIG`/`ACL` 参数 | `parseRESPArrayWithSkip` 仅保留命令名与首个 Key，`cmdTakesKey` 屏蔽脚本与配置命令参数 | **否** |
+| MySQL SQL 中的字符串/数字/十六进制（`0x...`）字面量、`/* ... */`/`-- ...`/`# ...` 注释、`IN (...)` 列表 | `NormalizeSQL` 剥离注释并替换为 `?` / `IN (?)`（按 Rune 安全截断至 160 字符） | **否** |
 | HTTP URL 路径 | 纯数字、UUID、`>= 16` 位 Hex 替换为 `:id` | 是（归一化后） |
-| Redis Key | 保留冒号前缀，动态后缀脱敏为 `*` | 是（TUI / `/metrics`）；JSONL 快照再做 **SHA-256 截断哈希**（`REDIS-<16hex>`） |
+| Redis Key | 含 `:` 保留安全前缀并将动态后缀脱敏为 `*`；无 `:` 的含数字/特殊字符/超长动态 Key 脱敏为 `*` | 是（TUI / `/metrics`）；JSONL 快照再做 **SHA-256 截断哈希**（`REDIS-<16hex>`） |
 | MySQL SQL 指纹 | 归一化模板（最长 160 字符） | 是（TUI / `/metrics`）；JSONL 快照再做 **SHA-256 截断哈希**（`MYSQL-<16hex>`） |
 | 逐条实时请求日志（Headless stdout） | 默认打印摘要；**`--redact-logs` 开启后完全抑制** | 受 `--redact-logs` 控制 |
 
@@ -108,4 +108,4 @@ WantedBy=multi-user.target
 - [ ] 已校验非 root + 最小 Capabilities 启动正常，且 `systemd` 已配置 `NoNewPrivileges=yes` 与 `ProtectSystem=strict`。
 - [ ] 若开启 `--snapshot-out`，确认目录属主受限且文件权限为 `0600`，并配置合理的日志轮转与保留期限。
 - [ ] 在目标环境检查实际业务 URL / Redis Key 是否存在未被折叠的自定义敏感标识。
-- [ ] 确认 `SIGTERM` 退出后 `sudo bpftool link show` 无残留挂载，且 `/debug/status` 中 `ringbuf_drops` 与 `map_full_drops` 可持续观测。
+- [ ] 确认 `SIGTERM` 退出后 `sudo bpftool link show` 无残留挂载，且 `/metrics` 与 `/debug/status` 中 `ringbuf_drops`、`map_full_drops`、`truncated_events` 可持续观测。

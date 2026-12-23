@@ -124,6 +124,37 @@ func TestParser_OrigLenTruncationResync(t *testing.T) {
 	}
 }
 
+func TestParser_1xxHeadNoBodyChunkedReqAndRawTargetRedaction(t *testing.T) {
+	p := NewParser()
+
+	// 1xx interim response must not pop pending[0]; query string must not leak into RawTarget.
+	_, _ = p.Feed(protocol.DirTX, ebpf.RoleClient, []byte("POST /items?token=secret123 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndata\r\n0\r\n\r\n"), 100)
+	if txns, _ := p.Feed(protocol.DirRX, ebpf.RoleClient, []byte("HTTP/1.1 100 Continue\r\n\r\n"), 120); len(txns) != 0 {
+		t.Fatalf("100 Continue must not emit a txn: %+v", txns)
+	}
+	txns, _ := p.Feed(protocol.DirRX, ebpf.RoleClient, []byte("HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok"), 300)
+	if len(txns) != 1 || txns[0].StatusCode != 201 || txns[0].RawTarget != "/items" || txns[0].Endpoint != "/items" {
+		t.Fatalf("unexpected txn after 100 Continue: %+v", txns)
+	}
+
+	// HEAD response with Content-Length must not swallow the next response.
+	_, _ = p.Feed(protocol.DirTX, ebpf.RoleClient, []byte("HEAD /blob HTTP/1.1\r\nHost: h\r\n\r\n"), 400)
+	_, _ = p.Feed(protocol.DirTX, ebpf.RoleClient, []byte("GET /next HTTP/1.1\r\nHost: h\r\n\r\n"), 410)
+	txns, _ = p.Feed(protocol.DirRX, ebpf.RoleClient, []byte("HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\nHTTP/1.1 304 Not Modified\r\nContent-Length: 512\r\n\r\n"), 500)
+	if len(txns) != 2 || txns[0].Method != "HEAD" || txns[1].Method != "GET" || txns[1].StatusCode != 304 {
+		t.Fatalf("expected HEAD and GET/304 without body skipping, got %+v", txns)
+	}
+
+	// >1 KB truncated header fragment is dropped on OrigLen > len(data) so the next request parses.
+	bigHdr := []byte("GET /oversized HTTP/1.1\r\nX-Pad: " + string(make([]byte, 1000)))
+	_, _ = p.FeedChunk(protocol.DirRX, ebpf.RoleServer, bigHdr, 2048, 600)
+	_, _ = p.FeedChunk(protocol.DirRX, ebpf.RoleServer, []byte("GET /ok HTTP/1.1\r\nHost: h\r\n\r\n"), 29, 700)
+	txns, _ = p.Feed(protocol.DirTX, ebpf.RoleServer, []byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), 800)
+	if len(txns) != 1 || txns[0].Endpoint != "/ok" {
+		t.Fatalf("expected /ok after >1KB truncated header drain, got %+v", txns)
+	}
+}
+
 func FuzzParse(f *testing.F) {
 	f.Add([]byte("GET /fast HTTP/1.1\r\nHost: x\r\n\r\n"), []byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
 	f.Add([]byte("POST /a/1 HTTP/1.1\r\nContent-Length: 5\r\n\r\n12345"), []byte("HTTP/1.1 502 Bad Gateway\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"))

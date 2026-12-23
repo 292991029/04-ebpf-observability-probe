@@ -70,6 +70,14 @@ func (s *ShardedReassembler) ProcessShard(shard int, evt ebpf.Event) []protocol.
 	return txns
 }
 
+func (s *ShardedReassembler) GCShard(shard int, nowNs, idleTimeoutNs uint64) int {
+	sh := &s.shards[shard]
+	sh.mu.Lock()
+	evicted := sh.r.GC(nowNs, idleTimeoutNs)
+	sh.mu.Unlock()
+	return evicted
+}
+
 func (s *ShardedReassembler) GC(nowNs, idleTimeoutNs uint64) int {
 	total := 0
 	for i := range s.shards {

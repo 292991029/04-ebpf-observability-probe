@@ -21,6 +21,7 @@ const (
 	OverflowEndpoint = "__overflow__"
 	// Avoid a full HDR array per second for infrequently accessed routes.
 	sparseLimit = 128
+	edgeIdleTTL = int64(300) // evict idle topology edges after 5 min
 )
 
 type EndpointKey struct {
@@ -107,6 +108,7 @@ type endpointSeries struct {
 
 type edgeSeries struct {
 	isTLS   bool
+	lastSec int64
 	buckets []bucket
 }
 
@@ -228,6 +230,7 @@ func (a *Aggregator) Record(tx protocol.Transaction, srcService, dstService stri
 		edgeKey = EdgeKey{SrcService: OverflowEndpoint, DstService: OverflowEndpoint, Protocol: OverflowEndpoint}
 	}
 	edge := a.ensureEdgeSeries(edgeKey)
+	edge.lastSec = sec
 	if tx.IsTLS {
 		edge.isTLS = true
 	}
@@ -420,24 +423,40 @@ func (a *Aggregator) recordBucket(buckets []bucket, sec int64, latUs int64, isEr
 	_ = b.hist.RecordValue(latUs)
 }
 
-// Expire releases samples even when a series stops receiving traffic. Keep
-// its label reserved so the Prometheus series budget stays bounded over time.
+// Expire releases samples even when a series stops receiving traffic. Endpoint
+// labels stay reserved so the Prometheus series budget stays bounded over time;
+// long-idle non-overflow topology edges (not exported to Prometheus) are evicted.
 func (a *Aggregator) Expire(now time.Time) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	oldest := now.Unix() - int64(a.slots()) + 1
-	clearExpired := func(buckets []bucket) {
+	nowSec := now.Unix()
+	oldest := nowSec - int64(a.slots()) + 1
+	idleEvictSec := max(int64(a.slots())*2, edgeIdleTTL)
+	clearExpired := func(buckets []bucket) bool {
+		hasActive := false
 		for i := range buckets {
-			if buckets[i].count != 0 && buckets[i].sec < oldest {
-				buckets[i] = bucket{}
+			if buckets[i].count != 0 {
+				if buckets[i].sec < oldest {
+					buckets[i] = bucket{}
+				} else {
+					hasActive = true
+				}
 			}
 		}
+		return hasActive
 	}
 	for _, series := range a.endpoints {
 		clearExpired(series.buckets)
 	}
-	for _, series := range a.edges {
-		clearExpired(series.buckets)
+	nearEdgeCap := len(a.edges) >= MaxEdgeKeys*3/4
+	for k, series := range a.edges {
+		hasActive := clearExpired(series.buckets)
+		if hasActive || k.SrcService == OverflowEndpoint || series.lastSec <= 0 {
+			continue
+		}
+		if (nearEdgeCap && series.lastSec < oldest) || (nowSec-series.lastSec >= idleEvictSec) {
+			delete(a.edges, k)
+		}
 	}
 	for _, buckets := range a.hotKeys {
 		for i := range buckets {

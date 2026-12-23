@@ -148,7 +148,7 @@ func TestReassembler_RedisMySQLAndTLS(t *testing.T) {
 		Tuple: ebpf.SockTuple{Role: ebpf.RoleClient},
 	})
 	q := append([]byte{0x03}, []byte("SELECT * FROM orders")...)
-	qPkt := append([]byte{byte(len(q)), 0x00, 0x00, 0x00}, q...)
+	qPkt = append([]byte{byte(len(q)), 0x00, 0x00, 0x00}, q...)
 	r.Process(ebpf.Event{
 		TsNs: 1_000_000, ConnSeq: 13, Tgid: 3000, FD: 8,
 		EventType: ebpf.EventDataTX, OrigLen: uint32(len(qPkt)), Payload: qPkt,
@@ -160,5 +160,63 @@ func TestReassembler_RedisMySQLAndTLS(t *testing.T) {
 	})
 	if len(truncTxns) != 1 || !truncTxns[0].IsSlow || truncTxns[0].Protocol != protocol.ProtoMySQL {
 		t.Fatalf("expected truncated MySQL ResultSet to complete via Reassembler, got %+v", truncTxns)
+	}
+}
+
+func TestReassembler_TLSUnlocksAfterCiphertextLockout(t *testing.T) {
+	r := NewReassembler()
+	tuple := ebpf.SockTuple{
+		SrcIP:   netip.MustParseAddr("127.0.0.1"),
+		DstIP:   netip.MustParseAddr("127.0.0.1"),
+		SrcPort: 443,
+		DstPort: 54321,
+		Family:  ebpf.AddrIPv4,
+		Role:    ebpf.RoleServer,
+	}
+	r.Process(ebpf.Event{
+		TsNs: 1, ConnSeq: 50, Tgid: 5000, FD: 9,
+		EventType: ebpf.EventConnOpen, Comm: "nginx", Tuple: tuple,
+	})
+
+	// Simulate 4 pre-handshake ciphertext packets locking the connection as Unknown.
+	for i := 0; i < 4; i++ {
+		if txns := r.Process(ebpf.Event{
+			TsNs: uint64(10 + i), ConnSeq: 50, Tgid: 5000, FD: 9,
+			EventType: ebpf.EventDataRX, Payload: []byte{0x16, 0x03, 0x03, 0x00, 0x10},
+		}); len(txns) != 0 {
+			t.Fatalf("unexpected txn on ciphertext: %+v", txns)
+		}
+	}
+	if r.Stats().UnknownConns != 1 {
+		t.Fatalf("expected UnknownConns=1 before TLS plaintext, got %d", r.Stats().UnknownConns)
+	}
+
+	// OpenSSL plaintext events must clear lockedUnknown and sniff HTTPS cleanly.
+	r.Process(ebpf.Event{
+		TsNs: 100, ConnSeq: 50, Tgid: 5000, FD: 9, IsTLS: true,
+		EventType: ebpf.EventTLSRX, Payload: []byte("GET /secure HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+	})
+	txns := r.Process(ebpf.Event{
+		TsNs: 350, ConnSeq: 50, Tgid: 5000, FD: 9, IsTLS: true,
+		EventType: ebpf.EventTLSTX, Payload: []byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+	})
+	if len(txns) != 1 || txns[0].Protocol != protocol.ProtoHTTP1 || !txns[0].IsTLS || txns[0].Endpoint != "/secure" {
+		t.Fatalf("expected TLS HTTP txn after ciphertext lockout recovery, got %+v", txns)
+	}
+	if r.Stats().UnknownConns != 0 {
+		t.Fatalf("expected UnknownConns decremented to 0 after TLS recovery, got %d", r.Stats().UnknownConns)
+	}
+}
+
+func TestReassembler_MaxConnsEviction(t *testing.T) {
+	r := NewReassembler(WithMaxConns(4))
+	for i := 0; i < 10; i++ {
+		r.Process(ebpf.Event{
+			TsNs: uint64(100 + i), ConnSeq: uint64(i + 1), Tgid: 100, FD: int32(i + 3),
+			EventType: ebpf.EventConnOpen,
+		})
+	}
+	if got := r.Stats().ActiveConns; got > 4 {
+		t.Fatalf("ActiveConns = %d, want <= 4", got)
 	}
 }

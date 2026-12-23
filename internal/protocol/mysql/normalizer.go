@@ -3,6 +3,7 @@ package mysql
 import (
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 const maxFingerprintLen = 160
@@ -51,6 +52,39 @@ func NormalizeSQL(raw string) (verb string, fingerprint string) {
 			continue
 		}
 
+		// Block comment /* ... */.
+		if c == '/' && i+1 < n && s[i+1] == '*' {
+			b.WriteByte(' ')
+			i += 2
+			for i < n {
+				if s[i] == '*' && i+1 < n && s[i+1] == '/' {
+					i += 2
+					break
+				}
+				i++
+			}
+			continue
+		}
+
+		// SQL line comment (-- followed by whitespace/EOF) or MySQL # comment.
+		if (c == '-' && i+1 < n && s[i+1] == '-' && (i+2 >= n || isSpaceByte(s[i+2]))) || c == '#' {
+			b.WriteByte(' ')
+			for i < n && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+
+		// Hex literal (0x... / 0X...) when not part of an identifier.
+		if c == '0' && i+2 < n && (s[i+1] == 'x' || s[i+1] == 'X') && isHexByte(s[i+2]) && (i == 0 || !isIdentChar(s[i-1])) {
+			b.WriteByte('?')
+			i += 2
+			for i < n && isHexByte(s[i]) {
+				i++
+			}
+			continue
+		}
+
 		// Numeric literal (only when not part of an identifier such as col1 or table2).
 		if isDigit(c) && (i == 0 || !isIdentChar(s[i-1])) {
 			b.WriteByte('?')
@@ -68,8 +102,8 @@ func NormalizeSQL(raw string) (verb string, fingerprint string) {
 	fp := reMultiSpace.ReplaceAllString(strings.TrimSpace(b.String()), " ")
 	fp = reInClause.ReplaceAllString(fp, "IN (?)")
 
-	if len(fp) > maxFingerprintLen {
-		fp = fp[:maxFingerprintLen]
+	if utf8.RuneCountInString(fp) > maxFingerprintLen {
+		fp = string([]rune(fp)[:maxFingerprintLen])
 	}
 
 	fields := strings.Fields(fp)
@@ -83,6 +117,16 @@ func NormalizeSQL(raw string) (verb string, fingerprint string) {
 
 func isDigit(c byte) bool {
 	return c >= '0' && c <= '9'
+}
+
+func isHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') ||
+		(c >= 'a' && c <= 'f') ||
+		(c >= 'A' && c <= 'F')
+}
+
+func isSpaceByte(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
 }
 
 func isIdentChar(c byte) bool {
