@@ -12,19 +12,51 @@ import (
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
 	"github.com/cilium/ebpf/rlimit"
+	ciliumebpf "github.com/cilium/ebpf"
+
+	"github.com/mini-pixie/ebpf-observability-probe/internal/discovery"
 )
 
 // Loader owns the lifecycle of compiled eBPF programs, attached links, and the RingBuffer reader.
 type Loader struct {
-	objs      probeObjects
-	links     []link.Link
-	reader    *ringbuf.Reader
-	closeOnce sync.Once
-	closeErr  error
+	objs             probeObjects
+	links            []link.Link
+	attachedTLSPaths []string
+	reader           *ringbuf.Reader
+	closeOnce        sync.Once
+	closeErr         error
 }
 
-// NewLoader loads eBPF objects, writes runtime config, attaches Phase 1 L4 hooks, and opens RingBuffer.
-func NewLoader(cfg Config) (*Loader, error) {
+// LoaderOption configures optional attachments on Loader initialization.
+type LoaderOption func(*loaderOptions)
+
+type loaderOptions struct {
+	openSSLLibs []discovery.OpenSSLLib
+}
+
+// WithOpenSSLLibs provides deduplicated libssl libraries to attach TLS uprobes/uretprobes to.
+func WithOpenSSLLibs(libs []discovery.OpenSSLLib) LoaderOption {
+	return func(o *loaderOptions) {
+		o.openSSLLibs = libs
+	}
+}
+
+// AttachedTLSPaths returns the OpenSSL shared library paths successfully attached.
+func (l *Loader) AttachedTLSPaths() []string {
+	out := make([]string, len(l.attachedTLSPaths))
+	copy(out, l.attachedTLSPaths)
+	return out
+}
+
+// NewLoader loads eBPF objects, writes runtime config, attaches L4/L7/TLS hooks, and opens RingBuffer.
+func NewLoader(cfg Config, opts ...LoaderOption) (*Loader, error) {
+	var lo loaderOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&lo)
+		}
+	}
+
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("remove memlock rlimit: %w", err)
 	}
@@ -128,6 +160,47 @@ func NewLoader(cfg Config) (*Loader, error) {
 	for _, h := range hooks {
 		if err := attach(h.name, h.fn); err != nil {
 			return nil, err
+		}
+	}
+
+	// Phase 3: Optional OpenSSL TLS uprobes / uretprobes.
+	if cfg.EnableTLS != 0 && len(lo.openSSLLibs) > 0 {
+		for _, lib := range lo.openSSLLibs {
+			ex, err := link.OpenExecutable(lib.Path)
+			if err != nil {
+				continue
+			}
+			attachedAny := false
+			for _, sym := range lib.Symbols {
+				var enterProg, exitProg *ciliumebpf.Program
+				switch sym {
+				case "SSL_write":
+					enterProg, exitProg = l.objs.UpSslWrite, l.objs.UrpSslWrite
+				case "SSL_write_ex":
+					enterProg, exitProg = l.objs.UpSslWriteEx, l.objs.UrpSslWriteEx
+				case "SSL_read":
+					enterProg, exitProg = l.objs.UpSslRead, l.objs.UrpSslRead
+				case "SSL_read_ex":
+					enterProg, exitProg = l.objs.UpSslReadEx, l.objs.UrpSslReadEx
+				default:
+					continue
+				}
+
+				if err := attach("uprobe/"+sym+"@"+lib.Path, func() (link.Link, error) {
+					return ex.Uprobe(sym, enterProg, nil)
+				}); err != nil {
+					return nil, err
+				}
+				if err := attach("uretprobe/"+sym+"@"+lib.Path, func() (link.Link, error) {
+					return ex.Uretprobe(sym, exitProg, nil)
+				}); err != nil {
+					return nil, err
+				}
+				attachedAny = true
+			}
+			if attachedAny {
+				l.attachedTLSPaths = append(l.attachedTLSPaths, lib.Path)
+			}
 		}
 	}
 

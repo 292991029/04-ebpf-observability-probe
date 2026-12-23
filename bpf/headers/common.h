@@ -78,6 +78,23 @@ struct rw_args_t {
 	__u32 pad;
 };
 
+struct ssl_fd_key_t {
+	__u32 tgid;
+	__u32 pad;
+	__u64 ssl_ptr;
+};
+
+struct ssl_args_t {
+	__u64 ssl_ptr;
+	__u64 buf_ptr;
+	__u64 out_len_ptr; /* size_t *written / *readbytes for _ex APIs */
+	__u32 req_len;
+	__s32 fd;          /* -1 until correlated via socket syscall or ssl_fd_map */
+	__u8  is_write;
+	__u8  is_ex;
+	__u8  pad[6];
+};
+
 /*
  * Shared RingBuffer event ABI (little-endian, explicit padding, no implicit holes).
  * Kernel emits PROBE_EVENT_HEADER_SIZE + payload_len bytes.
@@ -134,5 +151,7 @@ _Static_assert(sizeof(struct probe_stats_t) == 40, "probe_stats_t must be 40 byt
 _Static_assert(sizeof(struct probe_config_t) == 24, "probe_config_t must be 24 bytes");
 _Static_assert(sizeof(struct rw_args_t) == 24, "rw_args_t must be 24 bytes");
 _Static_assert(sizeof(struct scratch_buf_t) == 1128 + MAX_PAYLOAD_SIZE, "scratch_buf_t size mismatch");
+_Static_assert(sizeof(struct ssl_fd_key_t) == 16, "ssl_fd_key_t must be 16 bytes");
+_Static_assert(sizeof(struct ssl_args_t) == 40, "ssl_args_t must be 40 bytes");
 
 #endif /* __MINI_PIXIE_COMMON_H__ */

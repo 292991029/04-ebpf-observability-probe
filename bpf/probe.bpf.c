@@ -45,6 +45,20 @@ struct {
 } active_rw_args_map SEC(".maps");
 
 struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 10240);
+	__type(key, __u64); /* pid_tgid */
+	__type(value, struct ssl_args_t);
+} active_ssl_args_map SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 32768);
+	__type(key, struct ssl_fd_key_t);
+	__type(value, __s32); /* socket fd */
+} ssl_fd_map SEC(".maps");
+
+struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, 1);
 	__type(key, __u32);
@@ -109,6 +123,23 @@ static __always_inline void stat_inc_truncated(void)
 	struct probe_stats_t *st = bpf_map_lookup_elem(&probe_stats, &key);
 	if (st)
 		st->truncated_events++;
+}
+
+static __always_inline void stat_inc_tls_suppressed(void)
+{
+	__u32 key = 0;
+	struct probe_stats_t *st = bpf_map_lookup_elem(&probe_stats, &key);
+	if (st)
+		st->tls_suppressed++;
+}
+
+static __always_inline int is_tls_enabled(void)
+{
+	__u32 key = 0;
+	struct probe_config_t *cfg = bpf_map_lookup_elem(&probe_config, &key);
+	if (!cfg)
+		return 1;
+	return cfg->enable_tls != 0;
 }
 
 static __always_inline __u32 read_max_payload(void)
@@ -286,9 +317,78 @@ static __always_inline void emit_data_event(
 	stat_inc_emitted();
 }
 
+static __always_inline void emit_tls_event(
+	__u8 event_type,
+	__u64 pid_tgid,
+	__u64 cgroup_id,
+	__s32 fd,
+	const struct conn_info_t *info,
+	__u64 buf_ptr,
+	__u64 actual_len)
+{
+	__u32 key = 0;
+	struct scratch_buf_t *buf = bpf_map_lookup_elem(&scratch_heap, &key);
+	if (!buf || buf_ptr == 0 || actual_len == 0)
+		return;
+
+	struct probe_event_t *evt = &buf->evt;
+	evt->ts_ns = bpf_ktime_get_ns();
+	evt->cgroup_id = cgroup_id;
+	evt->conn_seq = info ? info->conn_seq : 0;
+	evt->tgid = (__u32)(pid_tgid >> 32);
+	evt->pid = (__u32)pid_tgid;
+	evt->fd = fd;
+	evt->orig_len = (__u32)actual_len;
+	evt->event_type = event_type;
+	evt->is_tls = 1;
+	__builtin_memset(evt->comm, 0, sizeof(evt->comm));
+	bpf_get_current_comm(evt->comm, sizeof(evt->comm));
+	if (info)
+		evt->tuple = info->tuple;
+	else
+		__builtin_memset(&evt->tuple, 0, sizeof(evt->tuple));
+	__builtin_memset(evt->pad, 0, sizeof(evt->pad));
+
+	__u32 cap = read_max_payload();
+	__u32 to_copy = (__u32)actual_len;
+	if (actual_len > cap) {
+		stat_inc_truncated();
+		to_copy = cap;
+	}
+	if (to_copy > MAX_PAYLOAD_SIZE)
+		to_copy = MAX_PAYLOAD_SIZE;
+
+	__u32 copied = 0;
+	barrier_var(to_copy);
+	if (to_copy > 0 && to_copy <= MAX_PAYLOAD_SIZE) {
+		if (bpf_probe_read_user(evt->payload, to_copy, (const void *)buf_ptr) == 0)
+			copied = to_copy;
+	}
+
+	if (copied == 0)
+		return;
+
+	evt->payload_len = (__u16)copied;
+	__u32 total_size = PROBE_EVENT_HEADER_SIZE + copied;
+	barrier_var(total_size);
+	if (total_size < PROBE_EVENT_HEADER_SIZE)
+		total_size = PROBE_EVENT_HEADER_SIZE;
+	if (total_size > sizeof(struct probe_event_t))
+		total_size = sizeof(struct probe_event_t);
+	barrier_var(total_size);
+
+	if (bpf_ringbuf_output(&events, evt, total_size, 0) < 0) {
+		stat_inc_ringbuf_drop();
+		return;
+	}
+
+	stat_inc_emitted();
+}
+
 /* ---------------- Submodules ---------------- */
 
 #include "sock_trace.bpf.h"
 #include "syscall_trace.bpf.h"
+#include "openssl_uprobe.bpf.h"
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";

@@ -13,7 +13,10 @@
   - 内核态新增 12 个 `read/write/sendto/recvfrom/readv/writev` tracepoint（`enter` O(1) 过滤、`exit` 仅在 `ret > 0` 时上报）
   - 用户态新增协议 Sniffer（HTTP/1.1 → Redis RESP → MySQL Wire）、HTTP/1.1 流式解析器（Keep-Alive、Chunked、截断重同步、路径归一化 `:id`、Fuzzing）与连接流重组器（16 KB 上限、60s GC）
   - 低资源 `demo/docker-compose.yml` 靶场（总内存上限 `< 500 MiB`）与 `scripts/smoke-test.sh`
-- [ ] Phase 3：MySQL / Redis（RESP）解析 + OpenSSL `SSL_read/write[_ex]` 明文抓取
+- [x] **Phase 3 Redis / MySQL 协议解析 + OpenSSL HTTPS 明文抓取**（待 Ubuntu 24.04 VM 实机验证）
+  - 内核态新增 8 个 OpenSSL uprobe/uretprobe（同时覆盖 `SSL_write/read` 与 OpenSSL 3.x `SSL_write_ex/read_ex`），采用 Syscall-Stack FD 关联并自动抑制密文重复上报
+  - 用户态新增 Redis RESP2/RESP3 基础解析器（支持 Pipelining、Key 前缀脱敏防泄露 Value）与 MySQL Wire 解析器（支持 `COM_QUERY`、`COM_STMT_PREPARE/EXECUTE`、ResultSet、SQL 指纹归一化与慢查询阈值标记）
+  - 新增 `internal/discovery` 自动扫描宿主机与容器内 `/proc/<pid>/root/.../libssl.so*`，按 `(dev, ino)` 去重挂载
 - [ ] Phase 4：`bubbletea/v2` 四视图 TUI + Prometheus `/metrics` + L3 压测报告
 
 ## 文档索引
@@ -45,8 +48,11 @@ make test-race
 make vmlinux
 make build
 
-# 6. 运行 Phase 2 L7 HTTP/1.1 追踪（或 --mode l4 查看纯连接生命周期）
+# 6. 运行 Phase 3 全协议追踪（HTTP/1.1 + HTTPS(OpenSSL) + Redis + MySQL）
 sudo ./bin/probe
+# 可选参数：
+# sudo ./bin/probe --enable-tls=true --slow-sql=50ms --mode l7
+# sudo ./bin/probe --ssl-lib=/lib/x86_64-linux-gnu/libssl.so.3
 # sudo ./bin/probe --mode l4 --pid <PID> --cgroup-id <ID> --log-level debug
 
 # 7. 启动低资源测试靶场（总内存上限 < 500 MiB）并执行轻量冒烟测试

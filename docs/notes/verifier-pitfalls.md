@@ -49,3 +49,17 @@
 - **根因分析**：`sys_enter_*` 无法预知内核实际接收字节数，只有 `sys_exit_*` 的 `ctx->ret` 才是真实成功写入长度。
 - **修复方式**：`sys_enter_*` 仅经 `conn_info_map` O(1) 过滤后暂存参数到 `active_rw_args_map`；统一在 `sys_exit_*` 仅当 `ctx->ret > 0` 时按实际字节数上报并立即删除临时表项。
 - **验证结果**：待 Ubuntu 24.04 VM 实机联调验证。
+
+---
+
+### [PIT-005] 前置设计规避：OpenSSL 3.x `_ex` API 漏抓与密文重复上报
+- **环境**：Phase 3 设计与编码阶段（Ubuntu 24.04 `libssl3t64` OpenSSL 3.0.13）
+- **潜在问题**：
+  1. 仅挂载 `SSL_write` / `SSL_read` 会完全漏抓 `curl` 等调用 `SSL_write_ex` / `SSL_read_ex` 的客户端；
+  2. 硬编码 `ssl_st -> bio_st -> num` 偏移在 OpenSSL 1.1.1 / 3.0 / 3.2 之间必然失效；
+  3. 同时启用 syscall tracepoint 与 OpenSSL uprobe 时，密文与明文会同时送入用户态导致解析错乱。
+- **根因分析**：`_ex` 系列返回 `1` 表示成功，真实读写长度写入第 4 参数指针 `size_t *`；且 TLS 加解密发生在用户态调用下层 socket syscall 之前/之后。
+- **修复方式**：
+  1. 通过 `internal/discovery` 动态检测 ELF 符号表并同时挂载标准与 `_ex` 四个符号（共 8 个 uprobe/uretprobe）；
+  2. 在 `handle_rw_enter` 检测 `active_ssl_args_map[pid_tgid]`，绑定 `SSL* -> fd` 写入 `ssl_fd_map` 并立即抑制本次 syscall 密文上报（累计 `tls_suppressed`）。
+- **验证结果**：待 Ubuntu 24.04 VM 实机验证 `curl -k https://localhost:8443/fast`。

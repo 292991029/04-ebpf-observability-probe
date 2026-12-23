@@ -14,7 +14,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mini-pixie/ebpf-observability-probe/internal/discovery"
 	"github.com/mini-pixie/ebpf-observability-probe/internal/ebpf"
+	"github.com/mini-pixie/ebpf-observability-probe/internal/protocol"
 	"github.com/mini-pixie/ebpf-observability-probe/internal/stream"
 )
 
@@ -46,12 +48,18 @@ func main() {
 		filterPID      uint
 		filterCgroupID uint64
 		mode           string
+		enableTLS      bool
+		sslLibsFlag    string
+		slowSQL        time.Duration
 		idleTimeout    time.Duration
 		logLevel       string
 	)
 	flag.UintVar(&filterPID, "pid", 0, "Only trace a specific TGID/PID (0 = all)")
 	flag.Uint64Var(&filterCgroupID, "cgroup-id", 0, "Only trace a specific cgroup v2 ID (0 = all)")
 	flag.StringVar(&mode, "mode", "l7", "Output mode: l7 (default) or l4 (connection lifecycle)")
+	flag.BoolVar(&enableTLS, "enable-tls", true, "Attach OpenSSL uprobes for HTTPS plaintext capture")
+	flag.StringVar(&sslLibsFlag, "ssl-lib", "", "Comma-separated explicit libssl.so paths (optional)")
+	flag.DurationVar(&slowSQL, "slow-sql", 50*time.Millisecond, "MySQL slow query threshold")
 	flag.DurationVar(&idleTimeout, "idle-timeout", 60*time.Second, "Idle connection GC timeout in l7 mode")
 	flag.StringVar(&logLevel, "log-level", "info", "Log level: debug, info, warn, error")
 	flag.Parse()
@@ -70,16 +78,35 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	loader, err := ebpf.NewLoader(ebpf.Config{
-		FilterTgid:     uint32(filterPID),
-		FilterCgroupID: filterCgroupID,
-		MaxPayload:     ebpf.MaxPayloadSize,
-	})
+	var sslLibs []discovery.OpenSSLLib
+	var tlsFlag uint8
+	if enableTLS {
+		var explicit []string
+		if strings.TrimSpace(sslLibsFlag) != "" {
+			explicit = strings.Split(sslLibsFlag, ",")
+		}
+		sslLibs = discovery.DiscoverOpenSSLLibs(explicit)
+		if len(sslLibs) > 0 {
+			tlsFlag = 1
+		} else {
+			slog.Warn("no OpenSSL libraries discovered; continuing with plaintext tracing only")
+		}
+	}
+
+	loader, err := ebpf.NewLoader(
+		ebpf.Config{
+			FilterTgid:     uint32(filterPID),
+			FilterCgroupID: filterCgroupID,
+			MaxPayload:     ebpf.MaxPayloadSize,
+			EnableTLS:      tlsFlag,
+		},
+		ebpf.WithOpenSSLLibs(sslLibs),
+	)
 	if err != nil {
 		slog.Error("failed to initialize eBPF loader", "err", err)
 		os.Exit(1)
 	}
-	reasm := stream.NewReassembler()
+	reasm := stream.NewReassembler(stream.WithSlowSQLThreshold(slowSQL))
 	defer func() {
 		if stats, sErr := loader.ReadStats(); sErr != nil {
 			slog.Warn("failed to read final probe_stats", "err", sErr)
@@ -107,7 +134,9 @@ func main() {
 		"mode", mode,
 		"filter_pid", filterPID,
 		"filter_cgroup_id", filterCgroupID,
+		"slow_sql", slowSQL,
 		"idle_timeout", idleTimeout,
+		"tls_libs", loader.AttachedTLSPaths(),
 	)
 
 	eventsCh := make(chan ebpf.Event, 4096)
@@ -148,15 +177,23 @@ func main() {
 		}
 
 		for _, tx := range reasm.Process(evt) {
+			protoName := tx.Protocol.String()
+			if tx.Protocol == protocol.ProtoHTTP1 && tx.IsTLS {
+				protoName = "HTTPS"
+			}
 			tlsTag := "PLAIN"
 			if tx.IsTLS {
 				tlsTag = "TLS"
 			}
+			slowTag := ""
+			if tx.IsSlow {
+				slowTag = " [SLOW]"
+			}
 			txSrc := formatAddrPort(tx.Tuple.SrcIP, tx.Tuple.SrcPort)
 			txDst := formatAddrPort(tx.Tuple.DstIP, tx.Tuple.DstPort)
-			fmt.Printf("%s %-5s %-5s %-6s comm=%-16s %-6s %-24s status=%-3d lat=%.2fms %s -> %s\n",
+			fmt.Printf("%s %-5s %-5s %-6s comm=%-16s %-7s %-32s status=%-3d lat=%.2fms%s %s -> %s\n",
 				time.Now().Format("15:04:05.000"),
-				tx.Protocol,
+				protoName,
 				tlsTag,
 				tx.Tuple.Role,
 				tx.Comm,
@@ -164,6 +201,7 @@ func main() {
 				tx.Endpoint,
 				tx.StatusCode,
 				float64(tx.LatencyNs)/1e6,
+				slowTag,
 				txSrc,
 				txDst,
 			)
