@@ -1,0 +1,31 @@
+# eBPF Verifier 与内核实战踩坑笔记
+
+> 本文件按 [03-engineering-standards.md](file:///d:/agy%20develop/04-ebpf-observability-probe/docs/03-engineering-standards.md) 第 6 节模板持续沉淀。  
+> Phase 1 实机调试过程中遇到的 Verifier 拒绝日志、CO-RE 兼容问题与 uprobe 异常均按时间追加于此。
+
+---
+
+### [PIT-000] 前置设计规避：`vmlinux.h` 缺失用户态地址族与错误码宏
+- **环境**：设计预研阶段（Ubuntu 24.04 / Linux 6.8+ / `bpftool btf dump`）
+- **潜在报错**：`error: use of undeclared identifier 'AF_INET'` / `'AF_INET6'` / `'EINPROGRESS'`
+- **根因分析**：由 BTF 导出的 `vmlinux.h` 仅包含内核类型定义（structs/enums/typedefs），不包含 `#define` 预处理宏（如 `<sys/socket.h>` 中的 `AF_INET`、`errno.h` 中的 `EINPROGRESS`）。同时在 eBPF C 中直接 `#include <sys/socket.h>` 易与 `vmlinux.h` 发生类型重定义冲突。
+- **修复方式**：在 `bpf/headers/common.h` 中对 `AF_INET (2)`、`AF_INET6 (10)`、`EINPROGRESS (115)` 做 `#ifndef` 兜底宏定义，不引入用户态系统头文件。
+- **验证结果**：待 Ubuntu 24.04 VM 运行 `make generate` 实机验证。
+
+---
+
+### [PIT-001] 前置设计规避：非阻塞 `connect()` 返回 `-EINPROGRESS` 导致漏抓建联
+- **环境**：设计预研阶段（Nginx / Go / Async I/O 常见模式）
+- **潜在问题**：仅在 `sys_exit_connect` 判断 `ret == 0` 时，会漏掉绝大多数高并发框架的非阻塞 TCP 连接建立。
+- **根因分析**：Nginx、Go netpoller、Netty 等将 socket 设为 `O_NONBLOCK`，调用 `connect()` 发起三次握手后立即返回 `-115`（`-EINPROGRESS`）。
+- **修复方式**：在 `tp_sys_exit_connect` 中同时放行 `ret == 0 || ret == -EINPROGRESS`，且确保此前已通过 `kp_tcp_v4_connect` / `kp_tcp_v6_connect` 成功捕获 `struct sock *` 并完成 `extract_sock_tuple`。
+- **验证结果**：待 Ubuntu 24.04 VM 实机验证 `curl` / Go 客户端连接捕获。
+
+---
+
+### [PIT-002] 前置设计规避：Go / Java 在 Linux 默认使用双栈 `AF_INET6` Socket
+- **环境**：设计预研阶段（Ubuntu 24.04）
+- **潜在问题**：仅挂载 `kprobe/tcp_v4_connect` 会漏掉 Go/Java 访问 IPv4 地址时的出向连接。
+- **根因分析**：Go/Java 运行时在启用 IPv6 的 Linux 主机上默认创建 `AF_INET6` 双栈 Socket，IPv4 目标会被映射为 `::ffff:x.x.x.x` 并走 `tcp_v6_connect`。
+- **修复方式**：内核态同时挂载 `kprobe/tcp_v4_connect` 与 `kprobe/tcp_v6_connect`，事件结构统一使用 16 字节 IP 数组；用户态 `internal/ebpf/abi.go` 通过 `netip.Addr.Unmap()` 将 IPv4-mapped IPv6 自动规范化为标准 IPv4。
+- **验证结果**：已编写跨平台单元测试 `TestDecodeEvent_IPv6AndMappedIPv4` 覆盖解码逻辑；内核钩子待 Ubuntu 24.04 VM 实机验证。

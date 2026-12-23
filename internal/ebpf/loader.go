@@ -1,0 +1,170 @@
+//go:build linux
+
+package ebpf
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+
+	"github.com/cilium/ebpf/link"
+	"github.com/cilium/ebpf/ringbuf"
+	"github.com/cilium/ebpf/rlimit"
+)
+
+// Loader owns the lifecycle of compiled eBPF programs, attached links, and the RingBuffer reader.
+type Loader struct {
+	objs      probeObjects
+	links     []link.Link
+	reader    *ringbuf.Reader
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// NewLoader loads eBPF objects, writes runtime config, attaches Phase 1 L4 hooks, and opens RingBuffer.
+func NewLoader(cfg Config) (*Loader, error) {
+	if err := rlimit.RemoveMemlock(); err != nil {
+		return nil, fmt.Errorf("remove memlock rlimit: %w", err)
+	}
+
+	l := &Loader{}
+	if err := loadProbeObjects(&l.objs, nil); err != nil {
+		return nil, fmt.Errorf("load eBPF objects: %w", err)
+	}
+
+	cfg.SelfTgid = uint32(os.Getpid())
+	if cfg.MaxPayload == 0 || cfg.MaxPayload > MaxPayloadSize {
+		cfg.MaxPayload = MaxPayloadSize
+	}
+	var key uint32
+	if err := l.objs.ProbeConfig.Update(&key, &cfg, 0); err != nil {
+		_ = l.objs.Close()
+		return nil, fmt.Errorf("write probe_config: %w", err)
+	}
+
+	attach := func(name string, fn func() (link.Link, error)) error {
+		lnk, err := fn()
+		if err != nil {
+			_ = l.Close()
+			return fmt.Errorf("attach %s: %w", name, err)
+		}
+		l.links = append(l.links, lnk)
+		return nil
+	}
+
+	hooks := []struct {
+		name string
+		fn   func() (link.Link, error)
+	}{
+		{"tp/sys_enter_connect", func() (link.Link, error) {
+			return link.Tracepoint("syscalls", "sys_enter_connect", l.objs.TpSysEnterConnect, nil)
+		}},
+		{"kprobe/tcp_v4_connect", func() (link.Link, error) {
+			return link.Kprobe("tcp_v4_connect", l.objs.KpTcpV4Connect, nil)
+		}},
+		{"kprobe/tcp_v6_connect", func() (link.Link, error) {
+			return link.Kprobe("tcp_v6_connect", l.objs.KpTcpV6Connect, nil)
+		}},
+		{"tp/sys_exit_connect", func() (link.Link, error) {
+			return link.Tracepoint("syscalls", "sys_exit_connect", l.objs.TpSysExitConnect, nil)
+		}},
+		{"kretprobe/inet_csk_accept", func() (link.Link, error) {
+			return link.Kretprobe("inet_csk_accept", l.objs.KrpInetCskAccept, nil)
+		}},
+		{"tp/sys_exit_accept", func() (link.Link, error) {
+			return link.Tracepoint("syscalls", "sys_exit_accept", l.objs.TpSysExitAccept, nil)
+		}},
+		{"tp/sys_exit_accept4", func() (link.Link, error) {
+			return link.Tracepoint("syscalls", "sys_exit_accept4", l.objs.TpSysExitAccept4, nil)
+		}},
+		{"tp/sys_enter_close", func() (link.Link, error) {
+			return link.Tracepoint("syscalls", "sys_enter_close", l.objs.TpSysEnterClose, nil)
+		}},
+		{"kprobe/tcp_close", func() (link.Link, error) {
+			return link.Kprobe("tcp_close", l.objs.KpTcpClose, nil)
+		}},
+	}
+
+	for _, h := range hooks {
+		if err := attach(h.name, h.fn); err != nil {
+			return nil, err
+		}
+	}
+
+	rd, err := ringbuf.NewReader(l.objs.Events)
+	if err != nil {
+		_ = l.Close()
+		return nil, fmt.Errorf("open ringbuf reader: %w", err)
+	}
+	l.reader = rd
+
+	return l, nil
+}
+
+// Run reads RingBuffer samples until ctx is canceled or reader is closed.
+func (l *Loader) Run(ctx context.Context, out chan<- Event) error {
+	go func() {
+		<-ctx.Done()
+		_ = l.reader.Close()
+	}()
+
+	for {
+		rec, err := l.reader.Read()
+		if err != nil {
+			if errors.Is(err, ringbuf.ErrClosed) {
+				return nil
+			}
+			return fmt.Errorf("read ringbuf: %w", err)
+		}
+
+		evt, err := DecodeEvent(rec.RawSample)
+		if err != nil {
+			return fmt.Errorf("decode event: %w", err)
+		}
+
+		select {
+		case out <- evt:
+		case <-ctx.Done():
+			return nil
+		}
+	}
+}
+
+// ReadStats aggregates Per-CPU counters from probe_stats.
+func (l *Loader) ReadStats() (Stats, error) {
+	var key uint32
+	var perCPU []Stats
+	if err := l.objs.ProbeStats.Lookup(&key, &perCPU); err != nil {
+		return Stats{}, fmt.Errorf("lookup probe_stats: %w", err)
+	}
+
+	var total Stats
+	for _, s := range perCPU {
+		total.EventsEmitted += s.EventsEmitted
+		total.RingbufDrops += s.RingbufDrops
+		total.MapFullDrops += s.MapFullDrops
+		total.TruncatedEvents += s.TruncatedEvents
+		total.TLSSuppressed += s.TLSSuppressed
+	}
+	return total, nil
+}
+
+// Close releases resources in strict reverse order: reader -> links -> eBPF collection.
+func (l *Loader) Close() error {
+	l.closeOnce.Do(func() {
+		var errs []error
+		if l.reader != nil {
+			errs = append(errs, l.reader.Close())
+		}
+		for i := len(l.links) - 1; i >= 0; i-- {
+			if l.links[i] != nil {
+				errs = append(errs, l.links[i].Close())
+			}
+		}
+		errs = append(errs, l.objs.Close())
+		l.closeErr = errors.Join(errs...)
+	})
+	return l.closeErr
+}

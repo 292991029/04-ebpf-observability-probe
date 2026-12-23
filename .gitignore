@@ -1,0 +1,17 @@
+# Build artifacts
+bin/
+*.test
+coverage.out
+
+# Generated eBPF headers and bpf2go outputs
+bpf/headers/vmlinux.h
+internal/ebpf/*_bpfel.go
+internal/ebpf/*_bpfel.o
+internal/ebpf/*_bpfeb.go
+internal/ebpf/*_bpfeb.o
+
+# OS / Editor files
+.DS_Store
+*.swp
+*.swo
+*~
