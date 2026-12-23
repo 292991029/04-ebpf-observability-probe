@@ -45,6 +45,7 @@ type Transaction struct {
 	Host        string
 	StatusCode  int
 	IsError     bool
+	IsSlow      bool
 	IsTLS       bool
 	LatencyNs   uint64
 	TimestampNs uint64
@@ -54,4 +55,9 @@ type Transaction struct {
 type Parser interface {
 	Feed(dir Direction, role ebpf.ConnRole, data []byte, tsNs uint64) ([]Transaction, error)
 	Reset()
+}
+
+// OverflowReporter is optionally implemented by parsers that track ring/buffer drops.
+type OverflowReporter interface {
+	OverflowCount() uint64
 }

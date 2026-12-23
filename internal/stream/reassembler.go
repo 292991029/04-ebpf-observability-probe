@@ -1,9 +1,13 @@
 package stream
 
 import (
+	"time"
+
 	"github.com/mini-pixie/ebpf-observability-probe/internal/ebpf"
 	"github.com/mini-pixie/ebpf-observability-probe/internal/protocol"
 	"github.com/mini-pixie/ebpf-observability-probe/internal/protocol/http1"
+	"github.com/mini-pixie/ebpf-observability-probe/internal/protocol/mysql"
+	"github.com/mini-pixie/ebpf-observability-probe/internal/protocol/redis"
 )
 
 const (
@@ -37,14 +41,32 @@ type connState struct {
 
 // Reassembler maintains per-connection L7 parser state keyed by (tgid, fd, conn_seq).
 type Reassembler struct {
-	conns map[ConnKey]*connState
-	stats Stats
+	conns              map[ConnKey]*connState
+	stats              Stats
+	slowSQLThresholdNs uint64
 }
 
-func NewReassembler() *Reassembler {
-	return &Reassembler{
-		conns: make(map[ConnKey]*connState),
+type Option func(*Reassembler)
+
+func WithSlowSQLThreshold(d time.Duration) Option {
+	return func(r *Reassembler) {
+		if d > 0 {
+			r.slowSQLThresholdNs = uint64(d.Nanoseconds())
+		}
 	}
+}
+
+func NewReassembler(opts ...Option) *Reassembler {
+	r := &Reassembler{
+		conns:              make(map[ConnKey]*connState),
+		slowSQLThresholdNs: mysql.DefaultSlowThresholdNs,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(r)
+		}
+	}
+	return r
 }
 
 func (r *Reassembler) Stats() Stats {
@@ -92,8 +114,13 @@ func (r *Reassembler) Process(evt ebpf.Event) []protocol.Transaction {
 			case protocol.ProtoHTTP1:
 				st.proto = detected
 				st.parser = http1.NewParser()
+			case protocol.ProtoRedis:
+				st.proto = detected
+				st.parser = redis.NewParser()
+			case protocol.ProtoMySQL:
+				st.proto = detected
+				st.parser = mysql.NewParser(r.slowSQLThresholdNs)
 			default:
-				// Redis / MySQL parsers will be wired in Phase 3.
 				if st.sniffAttempts >= maxSniffAttempts {
 					st.lockedUnknown = true
 					r.stats.UnknownConns++
@@ -112,13 +139,18 @@ func (r *Reassembler) Process(evt ebpf.Event) []protocol.Transaction {
 		}
 
 		var prevOverflows uint64
-		hp, isHTTP := st.parser.(*http1.Parser)
-		if isHTTP {
+		if rep, ok := st.parser.(protocol.OverflowReporter); ok {
+			prevOverflows = rep.OverflowCount()
+		} else if hp, ok := st.parser.(*http1.Parser); ok {
 			prevOverflows = hp.Overflows
 		}
 
 		txns, err := st.parser.Feed(dir, st.tuple.Role, evt.Payload, evt.TsNs)
-		if isHTTP && hp.Overflows > prevOverflows {
+		if rep, ok := st.parser.(protocol.OverflowReporter); ok {
+			if cur := rep.OverflowCount(); cur > prevOverflows {
+				r.stats.StreamOverflows += cur - prevOverflows
+			}
+		} else if hp, ok := st.parser.(*http1.Parser); ok && hp.Overflows > prevOverflows {
 			r.stats.StreamOverflows += hp.Overflows - prevOverflows
 		}
 		if err != nil || len(txns) == 0 {

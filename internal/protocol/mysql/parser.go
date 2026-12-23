@@ -1,0 +1,289 @@
+package mysql
+
+import (
+	"encoding/binary"
+
+	"github.com/mini-pixie/ebpf-observability-probe/internal/ebpf"
+	"github.com/mini-pixie/ebpf-observability-probe/internal/protocol"
+)
+
+const (
+	MaxStreamBufBytes       = 16 * 1024
+	DefaultSlowThresholdNs  = uint64(50_000_000) // 50ms
+	maxPendingQueries       = 64
+	maxPreparedStmts        = 256
+	mysqlHeaderLen          = 4
+
+	cmdQuit        = 0x01
+	cmdQuery       = 0x03
+	cmdPing        = 0x0e
+	cmdStmtPrepare = 0x16
+	cmdStmtExecute = 0x17
+)
+
+type respPhase uint8
+
+const (
+	phaseIdle respPhase = iota
+	phaseAwaitFirstPacket
+	phaseColumnDefs
+	phaseRows
+)
+
+type pendingQuery struct {
+	cmd         byte
+	verb        string
+	fingerprint string
+	tsNs        uint64
+}
+
+// Parser implements a streaming MySQL Wire Protocol parser covering COM_QUERY,
+// COM_STMT_PREPARE/EXECUTE, COM_PING, OK/ERR packets, and multi-packet ResultSets.
+type Parser struct {
+	reqBuf          []byte
+	respBuf         []byte
+	pending         []pendingQuery
+	stmtCache       map[uint32]pendingQuery
+	phase           respPhase
+	slowThresholdNs uint64
+	overflows       uint64
+}
+
+func NewParser(slowThresholdNs uint64) *Parser {
+	if slowThresholdNs == 0 {
+		slowThresholdNs = DefaultSlowThresholdNs
+	}
+	return &Parser{
+		stmtCache:       make(map[uint32]pendingQuery),
+		slowThresholdNs: slowThresholdNs,
+	}
+}
+
+func (p *Parser) Reset() {
+	p.reqBuf = p.reqBuf[:0]
+	p.respBuf = p.respBuf[:0]
+	p.pending = p.pending[:0]
+	p.phase = phaseIdle
+}
+
+func (p *Parser) OverflowCount() uint64 {
+	return p.overflows
+}
+
+func (p *Parser) Feed(dir protocol.Direction, role ebpf.ConnRole, data []byte, tsNs uint64) ([]protocol.Transaction, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+
+	isReq := (role == ebpf.RoleClient && dir == protocol.DirTX) ||
+		(role != ebpf.RoleClient && dir == protocol.DirRX)
+
+	if isReq {
+		p.appendBounded(&p.reqBuf, data)
+		p.parseRequests(tsNs)
+		return nil, nil
+	}
+
+	p.appendBounded(&p.respBuf, data)
+	return p.parseResponses(tsNs), nil
+}
+
+func (p *Parser) appendBounded(buf *[]byte, data []byte) {
+	if len(*buf)+len(data) > MaxStreamBufBytes {
+		*buf = (*buf)[:0]
+		p.overflows++
+	}
+	*buf = append(*buf, data...)
+}
+
+func (p *Parser) parseRequests(tsNs uint64) {
+	for {
+		pktLen, seq, payload, consumed, ok := readPacket(p.reqBuf)
+		if !ok {
+			if consumed > 0 {
+				p.reqBuf = p.reqBuf[consumed:]
+				continue
+			}
+			return
+		}
+		p.reqBuf = p.reqBuf[consumed:]
+		if pktLen == 0 || seq != 0 || len(payload) == 0 {
+			continue
+		}
+
+		// If previous response was truncated mid-resultset, resync on new seq==0 command.
+		if p.phase != phaseIdle && len(p.pending) == 0 {
+			p.phase = phaseIdle
+		}
+
+		cmd := payload[0]
+		switch cmd {
+		case cmdQuery:
+			verb, fp := NormalizeSQL(string(payload[1:]))
+			p.enqueue(pendingQuery{cmd: cmd, verb: verb, fingerprint: fp, tsNs: tsNs})
+		case cmdStmtPrepare:
+			verb, fp := NormalizeSQL(string(payload[1:]))
+			p.enqueue(pendingQuery{cmd: cmd, verb: verb, fingerprint: fp, tsNs: tsNs})
+		case cmdStmtExecute:
+			if len(payload) >= 5 {
+				stmtID := binary.LittleEndian.Uint32(payload[1:5])
+				if tmpl, found := p.stmtCache[stmtID]; found {
+					tmpl.cmd = cmd
+					tmpl.tsNs = tsNs
+					p.enqueue(tmpl)
+				} else {
+					p.enqueue(pendingQuery{cmd: cmd, verb: "EXECUTE", fingerprint: "STMT_EXECUTE ?", tsNs: tsNs})
+				}
+			}
+		case cmdPing:
+			p.enqueue(pendingQuery{cmd: cmd, verb: "PING", fingerprint: "COM_PING", tsNs: tsNs})
+		case cmdQuit:
+			p.Reset()
+			return
+		}
+	}
+}
+
+func (p *Parser) enqueue(q pendingQuery) {
+	if len(p.pending) >= maxPendingQueries {
+		p.pending = p.pending[1:]
+	}
+	p.pending = append(p.pending, q)
+	if p.phase == phaseIdle {
+		p.phase = phaseAwaitFirstPacket
+	}
+}
+
+func (p *Parser) parseResponses(tsNs uint64) []protocol.Transaction {
+	var txns []protocol.Transaction
+	for {
+		pktLen, _, payload, consumed, ok := readPacket(p.respBuf)
+		if !ok {
+			if consumed > 0 {
+				p.respBuf = p.respBuf[consumed:]
+				continue
+			}
+			return txns
+		}
+		p.respBuf = p.respBuf[consumed:]
+		if pktLen == 0 || len(payload) == 0 {
+			continue
+		}
+
+		marker := payload[0]
+		switch p.phase {
+		case phaseAwaitFirstPacket:
+			if len(p.pending) == 0 {
+				p.phase = phaseIdle
+				continue
+			}
+			q := p.pending[0]
+			switch marker {
+			case 0x00: // OK Packet (or COM_STMT_PREPARE_OK)
+				p.pending = p.pending[1:]
+				if q.cmd == cmdStmtPrepare && len(payload) >= 5 {
+					stmtID := binary.LittleEndian.Uint32(payload[1:5])
+					if len(p.stmtCache) >= maxPreparedStmts {
+						clear(p.stmtCache)
+					}
+					p.stmtCache[stmtID] = q
+				}
+				txns = append(txns, p.buildTxn(q, 0, false, tsNs))
+				p.resetPhaseForNext()
+			case 0xFF: // ERR Packet
+				p.pending = p.pending[1:]
+				errCode := 0
+				if len(payload) >= 3 {
+					errCode = int(binary.LittleEndian.Uint16(payload[1:3]))
+				}
+				txns = append(txns, p.buildTxn(q, errCode, true, tsNs))
+				p.resetPhaseForNext()
+			default:
+				// Column count packet starts a ResultSet.
+				p.phase = phaseColumnDefs
+			}
+
+		case phaseColumnDefs:
+			if marker == 0xFE && pktLen < 9 {
+				p.phase = phaseRows
+			} else if marker == 0xFF {
+				q := p.pending[0]
+				p.pending = p.pending[1:]
+				errCode := 0
+				if len(payload) >= 3 {
+					errCode = int(binary.LittleEndian.Uint16(payload[1:3]))
+				}
+				txns = append(txns, p.buildTxn(q, errCode, true, tsNs))
+				p.resetPhaseForNext()
+			}
+
+		case phaseRows:
+			if (marker == 0xFE || marker == 0x00) && pktLen < 9 {
+				if len(p.pending) > 0 {
+					q := p.pending[0]
+					p.pending = p.pending[1:]
+					txns = append(txns, p.buildTxn(q, 0, false, tsNs))
+				}
+				p.resetPhaseForNext()
+			} else if marker == 0xFF {
+				if len(p.pending) > 0 {
+					q := p.pending[0]
+					p.pending = p.pending[1:]
+					errCode := 0
+					if len(payload) >= 3 {
+						errCode = int(binary.LittleEndian.Uint16(payload[1:3]))
+					}
+					txns = append(txns, p.buildTxn(q, errCode, true, tsNs))
+				}
+				p.resetPhaseForNext()
+			}
+
+		default:
+			if len(p.pending) > 0 {
+				p.phase = phaseAwaitFirstPacket
+			}
+		}
+	}
+}
+
+func (p *Parser) resetPhaseForNext() {
+	if len(p.pending) > 0 {
+		p.phase = phaseAwaitFirstPacket
+	} else {
+		p.phase = phaseIdle
+	}
+}
+
+func (p *Parser) buildTxn(q pendingQuery, errCode int, isErr bool, tsNs uint64) protocol.Transaction {
+	var latency uint64
+	if tsNs >= q.tsNs {
+		latency = tsNs - q.tsNs
+	}
+	return protocol.Transaction{
+		Protocol:    protocol.ProtoMySQL,
+		Method:      q.verb,
+		Endpoint:    q.fingerprint,
+		StatusCode:  errCode,
+		IsError:     isErr,
+		IsSlow:      latency >= p.slowThresholdNs,
+		LatencyNs:   latency,
+		TimestampNs: tsNs,
+	}
+}
+
+func readPacket(buf []byte) (pktLen int, seq byte, payload []byte, consumed int, ok bool) {
+	if len(buf) < mysqlHeaderLen {
+		return 0, 0, nil, 0, false
+	}
+	pktLen = int(buf[0]) | int(buf[1])<<8 | int(buf[2])<<16
+	seq = buf[3]
+	if pktLen > MaxStreamBufBytes {
+		// Drop header to resync after huge/truncated packet.
+		return 0, 0, nil, mysqlHeaderLen, false
+	}
+	total := mysqlHeaderLen + pktLen
+	if len(buf) < total {
+		return 0, 0, nil, 0, false
+	}
+	return pktLen, seq, buf[mysqlHeaderLen:total], total, true
+}

@@ -3,8 +3,10 @@ package stream
 import (
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/mini-pixie/ebpf-observability-probe/internal/ebpf"
+	"github.com/mini-pixie/ebpf-observability-probe/internal/protocol"
 )
 
 func TestReassembler_HTTPLifecycleAndGC(t *testing.T) {
@@ -77,5 +79,65 @@ func TestReassembler_UnknownProtocolLockout(t *testing.T) {
 	}
 	if r.Stats().UnknownConns != 1 {
 		t.Fatalf("expected UnknownConns=1, got %d", r.Stats().UnknownConns)
+	}
+}
+
+func TestReassembler_RedisMySQLAndTLS(t *testing.T) {
+	r := NewReassembler(WithSlowSQLThreshold(50 * time.Millisecond))
+
+	// Redis over client connection.
+	r.Process(ebpf.Event{
+		TsNs: 10, ConnSeq: 10, Tgid: 3000, FD: 4,
+		EventType: ebpf.EventConnOpen, Comm: "api-server",
+		Tuple: ebpf.SockTuple{Role: ebpf.RoleClient},
+	})
+	r.Process(ebpf.Event{
+		TsNs: 20, ConnSeq: 10, Tgid: 3000, FD: 4,
+		EventType: ebpf.EventDataTX, Payload: []byte("*2\r\n$3\r\nGET\r\n$11\r\nuser:42:bio\r\n"),
+	})
+	rTxns := r.Process(ebpf.Event{
+		TsNs: 520, ConnSeq: 10, Tgid: 3000, FD: 4,
+		EventType: ebpf.EventDataRX, Payload: []byte("$3\r\nfoo\r\n"),
+	})
+	if len(rTxns) != 1 || rTxns[0].Protocol != protocol.ProtoRedis || rTxns[0].Endpoint != "GET user:*" {
+		t.Fatalf("unexpected redis txns: %+v", rTxns)
+	}
+
+	// MySQL slow query over client connection.
+	r.Process(ebpf.Event{
+		TsNs: 1000, ConnSeq: 11, Tgid: 3000, FD: 5,
+		EventType: ebpf.EventConnOpen, Comm: "api-server",
+		Tuple: ebpf.SockTuple{Role: ebpf.RoleClient},
+	})
+	qPayload := append([]byte{0x03}, []byte("SELECT * FROM orders WHERE id = 7")...)
+	qPkt := append([]byte{byte(len(qPayload)), 0x00, 0x00, 0x00}, qPayload...)
+	r.Process(ebpf.Event{
+		TsNs: 1_000_000, ConnSeq: 11, Tgid: 3000, FD: 5,
+		EventType: ebpf.EventDataTX, Payload: qPkt,
+	})
+	mTxns := r.Process(ebpf.Event{
+		TsNs: 80_000_000, ConnSeq: 11, Tgid: 3000, FD: 5,
+		EventType: ebpf.EventDataRX, Payload: []byte{0x02, 0x00, 0x00, 0x01, 0x00, 0x00},
+	})
+	if len(mTxns) != 1 || mTxns[0].Protocol != protocol.ProtoMySQL || !mTxns[0].IsSlow || mTxns[0].Endpoint != "SELECT * FROM orders WHERE id = ?" {
+		t.Fatalf("unexpected mysql txns: %+v", mTxns)
+	}
+
+	// HTTPS plaintext over OpenSSL TLS events.
+	r.Process(ebpf.Event{
+		TsNs: 2000, ConnSeq: 12, Tgid: 4000, FD: 6,
+		EventType: ebpf.EventConnOpen, Comm: "curl",
+		Tuple: ebpf.SockTuple{Role: ebpf.RoleClient},
+	})
+	r.Process(ebpf.Event{
+		TsNs: 2100, ConnSeq: 12, Tgid: 4000, FD: 6, IsTLS: true,
+		EventType: ebpf.EventTLSTX, Payload: []byte("GET /fast HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+	})
+	tTxns := r.Process(ebpf.Event{
+		TsNs: 3100, ConnSeq: 12, Tgid: 4000, FD: 6, IsTLS: true,
+		EventType: ebpf.EventTLSRX, Payload: []byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+	})
+	if len(tTxns) != 1 || tTxns[0].Protocol != protocol.ProtoHTTP1 || !tTxns[0].IsTLS || tTxns[0].Endpoint != "/fast" {
+		t.Fatalf("unexpected tls http txns: %+v", tTxns)
 	}
 }
