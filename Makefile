@@ -2,7 +2,7 @@ BINARY := bin/probe
 VMLINUX_H := bpf/headers/vmlinux.h
 BPF_BTF := /sys/kernel/btf/vmlinux
 
-.PHONY: check-env tidy vmlinux generate build test test-race lint clean run demo-up demo-down smoke bench
+.PHONY: check-env tidy vmlinux generate build test test-race lint clean run demo-up demo-down smoke bench bench-quick
 
 check-env:
 	@chmod +x scripts/check-env.sh
@@ -56,11 +56,12 @@ smoke:
 	@./scripts/smoke-test.sh
 
 bench:
-	@if [ -x scripts/bench.sh ]; then \
-		./scripts/bench.sh; \
-	else \
-		echo "TODO: scripts/bench.sh will be added in Phase 4"; \
-	fi
+	@chmod +x scripts/bench.sh
+	@./scripts/bench.sh
+
+bench-quick:
+	@chmod +x scripts/bench.sh
+	@./scripts/bench.sh --quick
 
 clean:
 	rm -rf bin/

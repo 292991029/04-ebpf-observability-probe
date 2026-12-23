@@ -17,7 +17,12 @@
   - 内核态新增 8 个 OpenSSL uprobe/uretprobe（同时覆盖 `SSL_write/read` 与 OpenSSL 3.x `SSL_write_ex/read_ex`），采用 Syscall-Stack FD 关联并自动抑制密文重复上报
   - 用户态新增 Redis RESP2/RESP3 基础解析器（支持 Pipelining、Key 前缀脱敏防泄露 Value）与 MySQL Wire 解析器（支持 `COM_QUERY`、`COM_STMT_PREPARE/EXECUTE`、ResultSet、SQL 指纹归一化与慢查询阈值标记）
   - 新增 `internal/discovery` 自动扫描宿主机与容器内 `/proc/<pid>/root/.../libssl.so*`，按 `(dev, ino)` 去重挂载
-- [ ] Phase 4：`bubbletea/v2` 四视图 TUI + Prometheus `/metrics` + L3 压测报告
+- [x] **Phase 4 `bubbletea/v2` 四视图 TUI + Prometheus `/metrics` + 聚合引擎 + L3 压测脚本**（待 Ubuntu 24.04 VM 实机验证）
+  - 新增 `internal/discovery/service.go`（cgroup v2/v1 容器短 ID 解析与服务名缓存）
+  - 新增 `internal/aggregator`（HDR Histogram `1us..60s` 滚动窗口、拓扑有向边、基数上限 `2048` 折叠 `__overflow__`、慢查询与 Redis 热点 Key 统计）
+  - 新增 `internal/exporter`（独立 Prometheus Registry 暴露契约 7 项指标于 `:9090/metrics`）
+  - 新增 `internal/tui`（`charm.land/bubbletea/v2` AltScreen 四视图仪表盘：`[1]` Overview RED、`[2]` Live Traffic、`[3]` Slow SQL/Hot Keys、`[4]` Topology，支持 `[p]` 暂停、`[s]` 排序、`[/]` 过滤）
+  - 新增 `scripts/bench.sh`（支持完整 3 轮与低资源 `--quick` 压测模式）与 `docs/notes/benchmark-report-template.md`
 
 ## 文档索引
 
@@ -26,6 +31,7 @@
 - [docs/02-system-architecture-spec.md](docs/02-system-architecture-spec.md) — 系统架构、共享 ABI 与协议规范
 - [docs/03-engineering-standards.md](docs/03-engineering-standards.md) — 目录结构、编码红线、测试与压测验收规范
 - [docs/notes/verifier-pitfalls.md](docs/notes/verifier-pitfalls.md) — eBPF Verifier 与内核排错笔记
+- [docs/notes/benchmark-report-template.md](docs/notes/benchmark-report-template.md) — L3 性能压测报告模板
 
 ## 快速启动（Ubuntu 24.04 LTS）
 
@@ -48,18 +54,21 @@ make test-race
 make vmlinux
 make build
 
-# 6. 运行 Phase 3 全协议追踪（HTTP/1.1 + HTTPS(OpenSSL) + Redis + MySQL）
+# 6. 运行 Phase 4 交互式 TUI（非 TTY 或 --headless 自动切换文本流）+ Prometheus :9090/metrics
 sudo ./bin/probe
 # 可选参数：
-# sudo ./bin/probe --enable-tls=true --slow-sql=50ms --mode l7
+# sudo ./bin/probe --headless --metrics-addr :9090 --window 10s --enable-tls=true --slow-sql=50ms
 # sudo ./bin/probe --ssl-lib=/lib/x86_64-linux-gnu/libssl.so.3
 # sudo ./bin/probe --mode l4 --pid <PID> --cgroup-id <ID> --log-level debug
 
-# 7. 启动低资源测试靶场（总内存上限 < 500 MiB）并执行轻量冒烟测试
+# 查看 Prometheus 指标
+curl -s http://127.0.0.1:9090/metrics | grep ebpf_probe_
+
+# 7. 启动低资源测试靶场（总内存上限 < 500 MiB）并执行轻量冒烟/压测
 make demo-up
 make smoke
-# 低并发短压测（可选）：./scripts/smoke-test.sh --light-load
-# 用完销毁靶场释放内存：
+make bench-quick                # 低资源快速压测 (-t2 -c20 -d10s)
+# make bench                    # 完整 L3 压测 (-t4 -c50 -d30s, 3 轮取中位数)
 make demo-down
 
 # 8. 运行 Fuzzing 测试（可选）
