@@ -2,7 +2,7 @@ BINARY := bin/probe
 VMLINUX_H := bpf/headers/vmlinux.h
 BPF_BTF := /sys/kernel/btf/vmlinux
 
-.PHONY: check-env tidy vmlinux generate build test test-race lint clean run demo-up demo-down bench
+.PHONY: check-env tidy vmlinux generate build test test-race lint clean run demo-up demo-down smoke bench
 
 check-env:
 	@chmod +x scripts/check-env.sh
@@ -44,18 +44,16 @@ run: build
 	sudo ./$(BINARY)
 
 demo-up:
-	@if [ -f demo/docker-compose.yml ]; then \
-		docker compose -f demo/docker-compose.yml up -d; \
-	else \
-		echo "TODO: demo/docker-compose.yml will be added in Phase 2"; \
-	fi
+	@chmod +x demo/nginx/gen-cert.sh
+	@./demo/nginx/gen-cert.sh
+	docker compose -f demo/docker-compose.yml up -d --build
 
 demo-down:
-	@if [ -f demo/docker-compose.yml ]; then \
-		docker compose -f demo/docker-compose.yml down; \
-	else \
-		echo "TODO: demo/docker-compose.yml will be added in Phase 2"; \
-	fi
+	docker compose -f demo/docker-compose.yml down
+
+smoke:
+	@chmod +x scripts/smoke-test.sh
+	@./scripts/smoke-test.sh
 
 bench:
 	@if [ -x scripts/bench.sh ]; then \

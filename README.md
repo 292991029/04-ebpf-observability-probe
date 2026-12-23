@@ -9,7 +9,10 @@
   - 支持 IPv4 / IPv6（含 IPv4-mapped IPv6 `::ffff:x.x.x.x`）TCP 主动建联（`connect`）、被动接收（`accept`/`accept4`）与关闭（`close`/`tcp_close`）事件追踪
   - 采集四元组、`tgid`、`pid`、`fd`、`conn_seq`、`comm`、`cgroup_id`
   - 优雅退出与 `probe_stats`（`events_emitted` / `ringbuf_drops` / `map_full_drops`）汇总输出
-- [ ] Phase 2：Syscall 数据捕获（含 `readv`/`writev`）+ 流重组 + HTTP/1.1 解析 + Docker 靶场
+- [x] **Phase 2 Syscall 载荷采集 + 流重组 + HTTP/1.1 解析 + 低资源靶场**（待 Ubuntu 24.04 VM 实机验证）
+  - 内核态新增 12 个 `read/write/sendto/recvfrom/readv/writev` tracepoint（`enter` O(1) 过滤、`exit` 仅在 `ret > 0` 时上报）
+  - 用户态新增协议 Sniffer（HTTP/1.1 → Redis RESP → MySQL Wire）、HTTP/1.1 流式解析器（Keep-Alive、Chunked、截断重同步、路径归一化 `:id`、Fuzzing）与连接流重组器（16 KB 上限、60s GC）
+  - 低资源 `demo/docker-compose.yml` 靶场（总内存上限 `< 500 MiB`）与 `scripts/smoke-test.sh`
 - [ ] Phase 3：MySQL / Redis（RESP）解析 + OpenSSL `SSL_read/write[_ex]` 明文抓取
 - [ ] Phase 4：`bubbletea/v2` 四视图 TUI + Prometheus `/metrics` + L3 压测报告
 
@@ -42,11 +45,20 @@ make test-race
 make vmlinux
 make build
 
-# 6. 运行 Phase 1 L4 TCP 连接追踪（Ctrl+C 优雅退出并自动卸载所有 link）
+# 6. 运行 Phase 2 L7 HTTP/1.1 追踪（或 --mode l4 查看纯连接生命周期）
 sudo ./bin/probe
-# 可选过滤参数：
-# sudo ./bin/probe --pid <PID> --cgroup-id <ID> --log-level debug
+# sudo ./bin/probe --mode l4 --pid <PID> --cgroup-id <ID> --log-level debug
 
-# 7. 验证退出后内核无残留挂载
+# 7. 启动低资源测试靶场（总内存上限 < 500 MiB）并执行轻量冒烟测试
+make demo-up
+make smoke
+# 低并发短压测（可选）：./scripts/smoke-test.sh --light-load
+# 用完销毁靶场释放内存：
+make demo-down
+
+# 8. 运行 Fuzzing 测试（可选）
+go test -fuzz=FuzzParse -fuzztime=10s ./internal/protocol/http1/...
+
+# 9. 验证退出后内核无残留挂载
 sudo bpftool link show
 ```

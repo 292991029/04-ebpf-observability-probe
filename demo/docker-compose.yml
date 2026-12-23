@@ -1,0 +1,58 @@
+# Low-resource local observability testbed (< 500 MiB total memory cap).
+services:
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: mp-nginx
+    mem_limit: 48m
+    cpus: 0.5
+    ports:
+      - "8080:80"
+      - "8443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx/certs:/etc/nginx/certs:ro
+    depends_on:
+      - api-server
+    restart: unless-stopped
+
+  api-server:
+    build:
+      context: ./api-server
+    container_name: mp-api
+    mem_limit: 48m
+    cpus: 0.5
+    environment:
+      REDIS_ADDR: redis:6379
+      MYSQL_DSN: "demo:demo123@tcp(mysql:3306)/demo?parseTime=true&timeout=2s"
+    depends_on:
+      - redis
+      - mysql
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: mp-redis
+    mem_limit: 64m
+    cpus: 0.25
+    command: ["redis-server", "--maxmemory", "32mb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
+    restart: unless-stopped
+
+  mysql:
+    image: mysql:8.0
+    container_name: mp-mysql
+    mem_limit: 320m
+    cpus: 0.5
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: demo
+      MYSQL_USER: demo
+      MYSQL_PASSWORD: demo123
+    command:
+      - "--innodb-buffer-pool-size=64M"
+      - "--performance-schema=OFF"
+      - "--max-connections=32"
+      - "--skip-log-bin"
+      - "--table-open-cache=64"
+    volumes:
+      - ./mysql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    restart: unless-stopped

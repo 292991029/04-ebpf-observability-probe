@@ -10,6 +10,8 @@ internal/ebpf/*_bpfel.o
 internal/ebpf/*_bpfeb.go
 internal/ebpf/*_bpfeb.o
 
+demo/nginx/certs/
+
 # OS / Editor files
 .DS_Store
 *.swp
