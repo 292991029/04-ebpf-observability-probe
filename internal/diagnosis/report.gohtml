@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mini-pixie · 离线性能诊断</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f2f5f2;color:#173739;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1080px;padding:34px 26px 50px;margin:auto}
+header,footer,.between,.keys,.stats{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+header,.between,footer{justify-content:space-between}
+header{padding-bottom:18px;border-bottom:1px solid #bdcfc9}
+header strong{letter-spacing:.03em;font-size:17px}
+svg{display:block;width:100%}
+h1,h2,p{margin:0}
+h1{font-size:clamp(24px,4.5vw,36px);font-weight:630;letter-spacing:-.03em;line-height:1.35;margin-bottom:8px}
+h2{font-size:18px;letter-spacing:.01em;margin-bottom:4px}
+.hero{padding:28px 0 22px}
+small,.muted,.keys,footer{font-size:13px;color:#506966}
+.num,time,td{font-variant-numeric:tabular-nums}
+.tag{display:inline-block;padding:3px 10px;font-size:13px;font-weight:600;color:#145c50;background:#dbebe3;border-radius:5px}
+.warn,.red{background:#ffebdf;color:#9b351b}
+.warn{color:#77500a;background:#fff0c7}
+.stats{gap:30px;margin-top:16px}
+.stats b{font-weight:600;font-size:23px;margin-right:7px}
+section{padding:22px 26px 24px;background:white;border:1px solid #dce6e1;border-radius:14px;margin:0 0 16px;break-inside:avoid}
+.keys{gap:18px;margin:14px 0}
+.keys i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px}
+.learn{background:#9dbbb6;fill:#9dbbb6}
+.ok{background:#197a69;fill:#197a69}
+.alert{background:#d5533b;fill:#d5533b}
+.low{background:#e6a124;fill:#e6a124}
+.plot{padding:6px 0 8px;border-bottom:1px solid #dce6e1}
+.labels{display:flex;justify-content:space-between;margin-top:4px}
+.entry{display:grid;grid-template-columns:158px 1fr;gap:16px;margin:16px 0 6px;border-top:1px solid #e2eae6;padding-top:14px;overflow-wrap:anywhere}
+.entry b{display:block;margin:3px 0}
+.entry time{font-weight:600;display:block}
+.rel{color:#536864;border-left:3px solid #9dbbb6;padding-left:10px;margin:6px 0 0}
+.table{overflow:auto;padding-top:10px}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th,td{white-space:nowrap;text-align:right;border-bottom:1px solid #e3eae6;padding:9px 12px}
+th{font-weight:500;font-size:13px;background:#f4f7f5}
+td:first-child,th:first-child{text-align:left;padding-left:6px}
+td:last-child,th:last-child{text-align:left}
+details{margin-top:14px;border-top:1px solid #deeae4;padding-top:10px}
+summary{color:#11695d;font-weight:600;cursor:pointer}
+.note{margin:9px 0 2px}
+.note time{color:#7b4c08;padding-right:15px}
+footer{padding:0 4px}
+@media(max-width:620px){main{padding:16px 12px}section{padding:16px 14px}.stats{gap:12px}.stats b{font-size:19px}.entry{grid-template-columns:1fr;gap:4px}.keys{gap:10px}}
+</style>
+<main>
+<header><strong>mini-pixie <span class="muted">　/　离线性能诊断</span></strong>
+<span class="tag {{if .Synthetic}}warn{{end}}">{{.Source}}{{if .Synthetic}} · 非实测数据{{end}}</span></header>
+<div class="hero">
+<h1>{{.Status}}</h1>
+<p class="muted num">{{.Start.Format "2006-01-02 15:04:05"}} 至 {{.End.Format "2006-01-02 15:04:05"}} UTC　·　{{.Windows}} 个 {{.WindowSec}} 秒窗口</p>
+<div class="stats num">
+<span><b>{{.Ready}} / {{len .Endpoints}}</b>端点已建基线</span>
+<span><b>{{.Incidents}}</b>次异常</span><span><b>{{.Active}}</b>次未恢复</span>
+<span><b>{{len .Quality}}</b>窗数据受限</span>
+</div></div>
+{{if .Trend}}
+{{$focus := index .Endpoints 0}}{{$chart := .Chart}}
+<section>
+<div class="between"><h2>P99 延迟 · {{$focus.Route}}</h2><span class="tag">{{len .Trend}} 个最近窗口</span></div>
+<div class="muted">{{with $focus.Baseline}}基线 {{printf "%.2f" .Median.P99Ms}} ms　·　虚线为异常上限 {{printf "%.2f" .Upper.P99Ms}} ms{{else}}尚缺足够的可信窗口{{end}}　·　纵轴 0–{{printf "%.0f" $chart.Max}} ms</div>
+<div class="keys"><span><i class="learn"></i>学习基线</span><span><i class="ok"></i>阈值内</span><span><i class="alert"></i>任一指标越界</span><span><i class="low"></i>可信度低</span></div>
+<div class="plot">
+<svg viewBox="0 0 900 172" role="img" aria-label="P99 延迟趋势，详细数值见下方逐窗记录">
+<path d="M0 1H900 M0 43H900 M0 85H900 M0 127H900 M0 170H900" stroke="#dce6e1" stroke-width="1"/>
+{{range $chart.Bars}}<rect x="{{.X}}" y="{{.Y}}" width="{{.W}}" height="{{.H}}" rx="2" class="{{.Class}}"><title>{{.At.Format "15:04:05"}} · {{.State}} · {{printf "%.2f" .P99Ms}} ms</title></rect>
+{{end}}
+{{if $focus.Baseline}}<line x1="0" x2="900" y1="{{$chart.Limit}}" y2="{{$chart.Limit}}" stroke="#294647" stroke-dasharray="5 4" stroke-width="1.6"/>{{end}}
+</svg></div>
+<div class="labels muted num"><span>{{(index .Trend 0).At.Format "15:04:05"}}</span><span>按窗口顺序排列</span><span>{{.End.Format "15:04:05"}}</span></div>
+<details><summary>查看逐窗记录</summary><div class="table"><table>
+<thead><tr><th>窗口结束 UTC</th><th>请求数</th><th>P99 / ms</th><th>错误率</th><th>QPS</th><th>状态与证据</th></tr></thead>
+<tbody>{{range .Trend}}<tr><td>{{.At.Format "01-02 15:04:05"}}</td><td>{{.Count}}</td>{{if .Count}}<td>{{printf "%.2f" .P99Ms}}</td><td>{{printf "%.2f%%" .ErrorPct}}</td><td>{{printf "%.2f" .QPS}}</td>{{else}}<td colspan="3">缺测</td>{{end}}<td>{{.State}}　{{.Reason}}</td></tr>{{end}}</tbody>
+</table></div></details></section>
+{{end}}
+<section><h2>异常与恢复时间线</h2>
+<p class="muted">以连续两窗确认异常或恢复。同窗变化只能说明时间相关，无法证明因果。</p>
+{{range .Events}}
+<div class="entry"><div><time>{{.At.Format "01-02 15:04:05"}}</time><small>首窗 {{.Since.Format "15:04:05"}}</small></div>
+<div><span class="tag {{if eq .State "确认异常"}}red{{end}}">{{.State}}</span><b>{{.Route}}</b>
+<p>{{.Evidence}}</p>{{range .Related}}<p class="rel">同窗变化　{{.}}</p>{{end}}</div></div>
+{{else}}<p class="note">{{.Status}}</p>{{end}}</section>
+<section><h2>端点基线</h2><p class="muted">每个端点取前 {{training}} 个可信窗口的中位数。延迟和错误率列显示基线与上限。</p>
+<div class="table"><table><thead><tr><th>服务 · 协议 · 端点</th><th>P99 / ms</th><th>错误率</th><th>QPS 区间</th><th>异常次数</th><th>末窗状态</th></tr></thead>
+<tbody>{{range .Endpoints}}<tr><td>{{.Route}}</td>{{with .Baseline}}<td>{{printf "%.2f / %.2f" .Median.P99Ms .Upper.P99Ms}}</td><td>{{printf "%.2f%% / %.2f%%" .Median.ErrorPct .Upper.ErrorPct}}</td><td>{{printf "%.1f–%.1f" .LowQPS .Upper.QPS}}</td>{{else}}<td colspan="3">数据不足，已有 {{.Trained}} / {{training}} 窗</td>{{end}}<td>{{.Incidents}}</td><td>{{.Last.State}}{{if .Active}} · 未恢复{{end}}</td></tr>{{end}}</tbody>
+</table></div></section>
+<section><h2>数据可信度</h2>
+<p class="muted">丢失事件、时间不连续或单端点不足 {{minimum}} 次请求时，相关窗口不参与基线学习、异常确认或恢复判定。</p>
+{{range .Quality}}<p class="note"><time>{{.At.Format "01-02 15:04:05"}}</time>{{.Reason}}</p>{{else}}<p class="note">未发现丢失计数增量、时间间隔异常或样本不足。</p>{{end}}</section>
+<footer>mini-pixie　·　全部时间为 UTC，报告可离线查看。<span>基线仅适用于本次观测条件。</span></footer></main>
+</html>

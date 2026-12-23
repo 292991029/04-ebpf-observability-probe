@@ -114,6 +114,7 @@ func main() {
 		idleTimeout    time.Duration
 		window         time.Duration
 		metricsAddr    string
+		snapshotOut    string
 		headless       bool
 		logLevel       string
 	)
@@ -126,6 +127,7 @@ func main() {
 	flag.DurationVar(&idleTimeout, "idle-timeout", 60*time.Second, "Idle connection GC timeout in l7 mode")
 	flag.DurationVar(&window, "window", 10*time.Second, "Rolling aggregation window for TUI")
 	flag.StringVar(&metricsAddr, "metrics-addr", ":9090", "Prometheus /metrics listen address (empty to disable)")
+	flag.StringVar(&snapshotOut, "snapshot-out", "", "Write completed L7 aggregate windows to a new JSONL file (disabled by default)")
 	flag.BoolVar(&headless, "headless", false, "Disable TUI and emit plain text logs (auto-enabled without TTY)")
 	flag.StringVar(&logLevel, "log-level", "info", "Log level: debug, info, warn, error")
 	flag.Parse()
@@ -136,6 +138,12 @@ func main() {
 		os.Exit(2)
 	}
 
+	if snapshotOut != "" {
+		if err := checkSnapshotOptions(mode, window); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+	}
 	useTUI := !headless && mode == "l7" && isTerminal(os.Stdout)
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
@@ -182,7 +190,18 @@ func main() {
 	reasm := stream.NewReassembler(stream.WithSlowSQLThreshold(slowSQL))
 	var reasmMu sync.Mutex
 
-	agg := aggregator.New(aggregator.WithWindowSeconds(int(window.Seconds())))
+	var snapshots *os.File
+	options := []aggregator.Option{aggregator.WithWindowSeconds(int(window.Seconds()))}
+	if snapshotOut != "" {
+		snapshots, err = createSnapshotFile(snapshotOut)
+		if err != nil {
+			slog.Error("cannot create snapshot file", "err", err)
+			_ = loader.Close()
+			os.Exit(1)
+		}
+		options = append(options, aggregator.WithCompletedWindow())
+	}
+	agg := aggregator.New(options...)
 	exp := exporter.New()
 	provider := &runtimeProvider{
 		agg:        agg,
@@ -200,26 +219,27 @@ func main() {
 	}
 
 	eventsCh := make(chan ebpf.Event, 4096)
-	readerErrCh := make(chan error, 1)
-	go func() {
-		readerErrCh <- loader.Run(ctx, eventsCh)
-		close(eventsCh)
-	}()
+	readerErrCh := startReader(ctx, stop, loader.Run, eventsCh)
 
 	// Periodically sync kernel probe_stats -> Prometheus & TUI health header.
 	var statsWG sync.WaitGroup
+	var snapshotErr error
 	statsWG.Add(1)
 	go func() {
 		defer statsWG.Done()
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
+		// Start at the next whole second and skip a partial first window.
+		nextEnd := time.Now().Truncate(time.Second).Add(time.Second).Add(window)
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				now := time.Now()
 				st, sErr := loader.ReadStats()
 				if sErr != nil {
+					agg.Expire(now)
 					continue
 				}
 				reasmMu.Lock()
@@ -228,6 +248,20 @@ func main() {
 				cardOver := agg.CardinalityOverflows()
 				exp.SyncKernelStats(st, rs.ActiveConns, cardOver)
 				provider.setHealth(st, rs, cardOver)
+				if snapshots != nil {
+					end := now.Truncate(time.Second)
+					if !end.Before(nextEnd) {
+						// A delayed tick must not re-export an already expired bucket.
+						if snapshotErr = writeWindow(snapshots, agg, end, st, rs); snapshotErr != nil {
+							agg.Expire(now)
+							stop()
+							return
+						}
+						nextEnd = end.Add(window)
+					}
+				}
+				// Expire after exporting so boundary jitter cannot evict the window being written.
+				agg.Expire(now)
 			}
 		}
 	}()
@@ -282,8 +316,8 @@ func main() {
 					srcSvc, dstSvc = localSvc, peerSvc
 				}
 
-				agg.Record(tx, srcSvc, dstSvc, now)
-				exp.RecordTransaction(tx, dstSvc)
+				key := agg.Record(tx, srcSvc, dstSvc, now)
+				exp.RecordTransaction(tx, key)
 
 				if !useTUI {
 					protoName := tx.Protocol.String()
@@ -326,6 +360,7 @@ func main() {
 		stop()
 	} else {
 		slog.Info("mini-pixie eBPF tracer started (headless mode; Ctrl+C to stop)",
+			"probe_pid", os.Getpid(),
 			"mode", mode,
 			"metrics_addr", metricsAddr,
 			"filter_pid", filterPID,
@@ -340,6 +375,11 @@ func main() {
 	readerErr := <-readerErrCh
 	consumerWG.Wait()
 	statsWG.Wait()
+	if snapshots != nil {
+		if closeErr := snapshots.Close(); snapshotErr == nil {
+			snapshotErr = closeErr
+		}
+	}
 
 	if stats, sErr := loader.ReadStats(); sErr != nil {
 		slog.Warn("failed to read final probe_stats", "err", sErr)
@@ -363,6 +403,10 @@ func main() {
 
 	if cErr := loader.Close(); cErr != nil {
 		slog.Error("failed to close eBPF loader cleanly", "err", cErr)
+		os.Exit(1)
+	}
+	if snapshotErr != nil {
+		slog.Error("could not save completed diagnostic windows", "err", snapshotErr)
 		os.Exit(1)
 	}
 	if readerErr != nil {
