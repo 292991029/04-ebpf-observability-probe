@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/mini-pixie/ebpf-observability-probe/internal/aggregator"
+	"github.com/292991029/04-ebpf-observability-probe/internal/aggregator"
 )
 
 func TestRealAggregatorAcrossIdleAndRecovery(t *testing.T) {

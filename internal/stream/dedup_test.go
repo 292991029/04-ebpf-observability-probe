@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mini-pixie/ebpf-observability-probe/internal/ebpf"
+	"github.com/292991029/04-ebpf-observability-probe/internal/ebpf"
 )
 
 func TestSameHostDedup(t *testing.T) {

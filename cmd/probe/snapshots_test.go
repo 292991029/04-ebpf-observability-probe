@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mini-pixie/ebpf-observability-probe/internal/aggregator"
-	"github.com/mini-pixie/ebpf-observability-probe/internal/diagnosis"
-	"github.com/mini-pixie/ebpf-observability-probe/internal/ebpf"
-	"github.com/mini-pixie/ebpf-observability-probe/internal/protocol"
-	"github.com/mini-pixie/ebpf-observability-probe/internal/stream"
+	"github.com/292991029/04-ebpf-observability-probe/internal/aggregator"
+	"github.com/292991029/04-ebpf-observability-probe/internal/diagnosis"
+	"github.com/292991029/04-ebpf-observability-probe/internal/ebpf"
+	"github.com/292991029/04-ebpf-observability-probe/internal/protocol"
+	"github.com/292991029/04-ebpf-observability-probe/internal/stream"
 )
 
 func TestSnapshotOptionsAndExclusiveCreate(t *testing.T) {

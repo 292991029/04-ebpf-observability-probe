@@ -16,7 +16,7 @@ import (
 	"github.com/cilium/ebpf/rlimit"
 	ciliumebpf "github.com/cilium/ebpf"
 
-	"github.com/mini-pixie/ebpf-observability-probe/internal/discovery"
+	"github.com/292991029/04-ebpf-observability-probe/internal/discovery"
 )
 
 // Loader owns the lifecycle of compiled eBPF programs, attached links, and the RingBuffer reader.

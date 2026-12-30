@@ -10,7 +10,7 @@ import (
 	"io"
 	"os"
 
-	"github.com/mini-pixie/ebpf-observability-probe/internal/diagnosis"
+	"github.com/292991029/04-ebpf-observability-probe/internal/diagnosis"
 )
 
 func main() {

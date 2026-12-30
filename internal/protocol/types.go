@@ -1,6 +1,6 @@
 package protocol
 
-import "github.com/mini-pixie/ebpf-observability-probe/internal/ebpf"
+import "github.com/292991029/04-ebpf-observability-probe/internal/ebpf"
 
 type Protocol uint8
 

@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mini-pixie/ebpf-observability-probe/internal/ebpf"
-	"github.com/mini-pixie/ebpf-observability-probe/internal/protocol"
+	"github.com/292991029/04-ebpf-observability-probe/internal/ebpf"
+	"github.com/292991029/04-ebpf-observability-probe/internal/protocol"
 )
 
 func TestSanitizeKey(t *testing.T) {

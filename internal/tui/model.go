@@ -12,7 +12,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/mini-pixie/ebpf-observability-probe/internal/aggregator"
+	"github.com/292991029/04-ebpf-observability-probe/internal/aggregator"
 )
 
 var reANSI = regexp.MustCompile("\x1b(?:\\[[0-9;?]*[ -/]*[@-~]|\\][^\\x07\\x1b]*(?:\\x07|\x1b\\\\))")

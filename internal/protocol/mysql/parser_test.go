@@ -4,8 +4,8 @@ import (
 	"encoding/binary"
 	"testing"
 
-	"github.com/mini-pixie/ebpf-observability-probe/internal/ebpf"
-	"github.com/mini-pixie/ebpf-observability-probe/internal/protocol"
+	"github.com/292991029/04-ebpf-observability-probe/internal/ebpf"
+	"github.com/292991029/04-ebpf-observability-probe/internal/protocol"
 )
 
 func mysqlPkt(seq byte, payload []byte) []byte {

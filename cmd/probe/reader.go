@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/mini-pixie/ebpf-observability-probe/internal/ebpf"
+	"github.com/292991029/04-ebpf-observability-probe/internal/ebpf"
 )
 
 // The reader is the sole producer. Its exit must also wake the UI, stats

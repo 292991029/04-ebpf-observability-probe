@@ -5,7 +5,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/mini-pixie/ebpf-observability-probe/internal/ebpf"
+	"github.com/292991029/04-ebpf-observability-probe/internal/ebpf"
 )
 
 func TestShardedReassembler_DeterministicAndParallel(t *testing.T) {

@@ -1,4 +1,4 @@
-module github.com/mini-pixie/ebpf-observability-probe
+module github.com/292991029/04-ebpf-observability-probe
 
 go 1.25.0
 
